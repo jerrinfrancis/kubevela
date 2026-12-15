@@ -26,12 +26,14 @@ import (
 	"strings"
 
 	wfTypesv1alpha1 "github.com/kubevela/pkg/apis/oam/v1alpha1"
+	"github.com/kubevela/pkg/util/singleton"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes/scheme"
 
 	"github.com/pkg/errors"
 	"github.com/spf13/cobra"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/yaml"
 
@@ -41,10 +43,12 @@ import (
 	"github.com/oam-dev/kubevela/apis/types"
 	"github.com/oam-dev/kubevela/pkg/appfile/dryrun"
 	pkgdef "github.com/oam-dev/kubevela/pkg/definition"
+	"github.com/oam-dev/kubevela/pkg/legacy/legacyflags"
 	"github.com/oam-dev/kubevela/pkg/oam"
 	oamutil "github.com/oam-dev/kubevela/pkg/oam/util"
 	"github.com/oam-dev/kubevela/pkg/utils"
 	"github.com/oam-dev/kubevela/pkg/utils/common"
+	"github.com/oam-dev/kubevela/pkg/utils/kubeconfig"
 	cmdutil "github.com/oam-dev/kubevela/pkg/utils/util"
 	"github.com/oam-dev/kubevela/pkg/workflow/step"
 )
@@ -112,6 +116,12 @@ vela dry-run -f app.yaml -f policy.yaml -f workflow.yaml
 				}
 			}
 
+			if !o.OfflineMode {
+				// A vela-core with another system namespace keeps its definitions, and publishes its settings, there.
+				if err := syncControllerSettings(cmd.Context(), c, o.DefinitionNamespace, cmd.Flags()); err != nil {
+					o.Errorf("Warning: %v; dry-run uses its flags' defaults\n", err)
+				}
+			}
 			buff, err := DryRunApplication(o, c, namespace, namespaceEnv)
 			if err != nil {
 				return err
@@ -122,10 +132,16 @@ vela dry-run -f app.yaml -f policy.yaml -f workflow.yaml
 	}
 
 	cmd.Flags().StringSliceVarP(&o.ApplicationFiles, "file", "f", []string{"app.yaml"}, "application related file names")
+	// The rules the controller renders with, and the flags that relax them.
+	legacyflags.AddRenderFlags(cmd.Flags())
 	cmd.Flags().StringVarP(&o.DefinitionFile, "definition", "d", "", "specify a definition file or directory, it will only be used in dry-run rather than applied to K8s cluster")
-	cmd.Flags().BoolVar(&o.OfflineMode, "offline", false, "Run `dry-run` in offline / local mode, all validation steps will be skipped")
+	cmd.Flags().BoolVar(&o.OfflineMode, "offline", false, "Run `dry-run` in offline / local mode, all validation steps will be skipped. Without a usable kubeconfig, what a source or template reads with vela/kube comes from the objects given with -d")
 	cmd.Flags().BoolVar(&o.MergeStandaloneFiles, "merge", false, "Merge standalone files to produce dry-run results")
 	cmd.Flags().StringVarP(&o.DefinitionNamespace, "definition-namespace", "x", "", "Specify which namespace the definition locates. (default \"vela-system\")")
+	cmd.Flags().BoolVar(&oam.LegacyDefinitionRevisionPins, oam.SettingLegacyDefinitionRevisionPins, false, "Read <name>@v<n> on a definition that sets spec.version as the revision <name>-v<n> where one exists, as vela-core does with --legacy-definition-revision-pins. "+controllerSettingDefault)
+	_ = cmd.Flags().MarkDeprecated(oam.SettingLegacyDefinitionRevisionPins, "it is a migration aid and will be removed; pin a release with <name>@v<version> instead")
+	cmd.Flags().BoolVar(&oam.AllowCrateRevisionPins, oam.SettingAllowCrateRevisionPins, false, "Allow a crate type, <crate>/<line>/<name>, to pin a revision with @v<n>, as vela-core does with --allow-crate-revision-pins. "+controllerSettingDefault+"; the server-side check always uses vela-core's")
+	cmd.Flags().BoolVar(&oam.ApplicationDefaultAutoUpdate, oam.SettingApplicationDefaultAutoUpdate, false, "Default for app.oam.dev/autoUpdate, as vela-core's --application-default-auto-update. "+controllerSettingDefault)
 	addNamespaceAndEnvArg(cmd)
 	cmd.SetOut(ioStreams.Out)
 	return cmd
@@ -142,6 +158,7 @@ func DryRunApplication(cmdOption *DryRunCmdOptions, c common.Args, namespace str
 		if err != nil {
 			return buff, err
 		}
+		defaultDefinitionNamespace(objs, cmdOption.DefinitionNamespace)
 	}
 
 	// Load a kubernetes client
@@ -150,6 +167,9 @@ func DryRunApplication(cmdOption *DryRunCmdOptions, c common.Args, namespace str
 		// We will load a fake client with all the objects present in the definitions file preloaded
 		objs = includeBuiltinWorkflowStepDefinition(objs)
 		newClient, err = c.GetFakeClient(objs)
+		if err == nil {
+			useOfflineClientWithoutKubeconfig(newClient)
+		}
 	} else {
 		// Load an actual client here
 		newClient, err = c.GetClient()
@@ -203,6 +223,41 @@ func DryRunApplication(cmdOption *DryRunCmdOptions, c common.Args, namespace str
 		return buff, err
 	}
 	return buff, nil
+}
+
+// defaultDefinitionNamespace gives each definition in objs that names no
+// namespace the one it would be installed into: definitionNamespace (-x) when
+// set, else the system definition namespace, where `vela def apply` installs a
+// definition that names none. A definition's tier is decided by its namespace
+// (renderscope.TierOf), so without this the dry-run judged such a file as a
+// tenant definition and refused what the controller accepts once it is
+// installed. Other objects are left as they are.
+func defaultDefinitionNamespace(objs []*unstructured.Unstructured, definitionNamespace string) {
+	ns := definitionNamespace
+	if ns == "" {
+		ns = oam.SystemDefinitionNamespace
+	}
+	for _, obj := range objs {
+		if obj == nil || obj.GetNamespace() != "" {
+			continue
+		}
+		gv, err := schema.ParseGroupVersion(obj.GetAPIVersion())
+		if err != nil || gv.Group != corev1beta1.Group || !strings.HasSuffix(obj.GetKind(), "Definition") {
+			continue
+		}
+		obj.SetNamespace(ns)
+	}
+}
+
+// useOfflineClientWithoutKubeconfig points the shared client that CUE
+// providers read with (vela/kube in a source or template) at the offline
+// client, so those reads see the objects given with -d. It does so only when
+// no kubeconfig is usable: the shared client is otherwise built on
+// controller-runtime's GetConfigOrDie, which exits the process.
+func useOfflineClientWithoutKubeconfig(c client.Client) {
+	if kubeconfig.Check() != nil {
+		singleton.KubeClient.Set(c)
+	}
 }
 
 func readObj(path string) (*unstructured.Unstructured, error) {

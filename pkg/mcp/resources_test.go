@@ -18,10 +18,12 @@ package mcp
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"strings"
+	"time"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
@@ -78,7 +80,11 @@ func managedFixtures() []client.Object {
 			Selector: &metav1.LabelSelector{MatchLabels: labels},
 			Template: corev1.PodTemplateSpec{ObjectMeta: metav1.ObjectMeta{Labels: labels}, Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "web", Image: "nginx"}}}},
 		},
-		Status: appsv1.DeploymentStatus{Replicas: 2, UpdatedReplicas: 2, ReadyReplicas: 2, AvailableReplicas: 2, ObservedGeneration: 1},
+		// A finished rollout, as kstatus reads one: Current.
+		Status: appsv1.DeploymentStatus{Replicas: 2, UpdatedReplicas: 2, ReadyReplicas: 2, AvailableReplicas: 2, ObservedGeneration: 1, Conditions: []appsv1.DeploymentCondition{
+			{Type: appsv1.DeploymentProgressing, Status: corev1.ConditionTrue, Reason: "NewReplicaSetAvailable"},
+			{Type: appsv1.DeploymentAvailable, Status: corev1.ConditionTrue, Reason: "MinimumReplicasAvailable"},
+		}},
 	}
 	rsOwner := metav1.OwnerReference{APIVersion: "apps/v1", Kind: "Deployment", Name: "web", UID: "dep-uid", Controller: ptr.To(true)}
 	rs := &appsv1.ReplicaSet{
@@ -148,7 +154,8 @@ func jobFixturesWith(first, second corev1.PodPhase) []client.Object {
 				Selector: &metav1.LabelSelector{MatchLabels: labels},
 				Template: corev1.PodTemplateSpec{ObjectMeta: metav1.ObjectMeta{Labels: labels}, Spec: corev1.PodSpec{RestartPolicy: corev1.RestartPolicyNever}},
 			},
-			Status: batchv1.JobStatus{Active: 1, Failed: 1},
+			// Started and still retrying, which kstatus reads as Current.
+			Status: batchv1.JobStatus{Active: 1, Failed: 1, StartTime: &metav1.Time{Time: time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)}},
 		},
 		pod("migrate-1", first),
 		pod("migrate-2", second),
@@ -203,6 +210,21 @@ var _ = Describe("get_managed_resource", func() {
 		Expect(deploy.Tree[3].Kind).To(Equal("Pod"))
 		Expect(secret).NotTo(BeNil())
 		Expect(secret.Object).To(BeEmpty())
+	})
+
+	It("refuses a tracker whose compressed resources could not be decoded instead of reporting none", func() {
+		objs := managedFixtures()
+		for i, o := range objs {
+			if _, ok := o.(*v1beta1.ResourceTracker); ok {
+				bad := &v1beta1.ResourceTracker{}
+				Expect(json.Unmarshal([]byte(`{"metadata":{"name":"web-team-a","labels":{"app.oam.dev/name":"web","app.oam.dev/namespace":"team-a"}},"spec":{"type":"versioned","applicationGeneration":3,"compression":{"type":"zstd","data":"eHh4"}}}`), bad)).To(Succeed())
+				Expect(bad.Spec.DecodeError()).To(HaveOccurred())
+				objs[i] = bad
+			}
+		}
+		h = startHarness(Options{}, objs...)
+		res := h.call("get_managed_resource", map[string]any{"name": "web", "namespace": "team-a"}, nil)
+		Expect(errorText(res)).To(ContainSubstring("compressed spec of this ResourceTracker cannot be used"))
 	})
 
 	It("returns the live object for a single selection, redacted", func() {

@@ -18,6 +18,8 @@ package application
 
 import (
 	"context"
+	"encoding/json"
+	stderrors "errors"
 	"fmt"
 	"reflect"
 	"strings"
@@ -30,9 +32,7 @@ import (
 	authv1 "k8s.io/api/authorization/v1"
 	"k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/labels"
-	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/util/validation/field"
 	utilfeature "k8s.io/apiserver/pkg/util/feature"
 	"k8s.io/klog/v2"
@@ -42,6 +42,7 @@ import (
 	wfexpressions "github.com/kubevela/workflow/pkg/expressions"
 	wfbuiltin "github.com/kubevela/workflow/pkg/tasks/builtin"
 
+	"github.com/oam-dev/kubevela/apis/core.oam.dev/v1alpha1"
 	"github.com/oam-dev/kubevela/apis/core.oam.dev/v1beta1"
 	"github.com/oam-dev/kubevela/apis/types"
 	"github.com/oam-dev/kubevela/pkg/appfile"
@@ -53,14 +54,17 @@ import (
 	"github.com/oam-dev/kubevela/pkg/cue/cuex/providers/velaconfig"
 	"github.com/oam-dev/kubevela/pkg/definition/celexpr"
 	"github.com/oam-dev/kubevela/pkg/features"
+	"github.com/oam-dev/kubevela/pkg/legacy"
 	"github.com/oam-dev/kubevela/pkg/oam"
 	oamutil "github.com/oam-dev/kubevela/pkg/oam/util"
+	"github.com/oam-dev/kubevela/pkg/policy/envbinding"
 	"github.com/oam-dev/kubevela/pkg/sources"
+	webhookutils "github.com/oam-dev/kubevela/pkg/webhook/utils"
 	"github.com/oam-dev/kubevela/pkg/workflow/step"
 )
 
 // ValidateWorkflow validates the Application workflow
-func (h *ValidatingHandler) ValidateWorkflow(_ context.Context, app *v1beta1.Application) field.ErrorList {
+func (h *ValidatingHandler) ValidateWorkflow(ctx context.Context, app *v1beta1.Application) field.ErrorList {
 	var errs field.ErrorList
 	if app.Spec.Workflow != nil {
 		stepName := make(map[string]interface{})
@@ -85,6 +89,8 @@ func (h *ValidatingHandler) ValidateWorkflow(_ context.Context, app *v1beta1.App
 		// forEach.items may be an expression only in an Application that opts in,
 		// where the workflow resolves it when the loop starts.
 		stepsPath := field.NewPath("spec", "workflow", "steps")
+		errs = append(errs, internalStepTypes(stepsPath, app.Spec.Workflow.Steps)...)
+		errs = append(errs, h.referencedInternalSteps(ctx, app)...)
 		enabled := sources.ExpressionsEnabledFor(app.GetAnnotations())
 		errs = append(errs, wfbuiltin.ValidateForEachSteps(stepsPath, app.Spec.Workflow.Steps, enabled)...)
 		errs = append(errs, wfexpressions.MisplacedConditions(stepsPath, app.Spec.Workflow.Steps)...)
@@ -150,10 +156,22 @@ func (h *ValidatingHandler) ValidateComponents(ctx context.Context, app *v1beta1
 	var componentErrs field.ErrorList
 	// The render runs the Application's definitions, so what they read keeps to its namespace.
 	ctx = velaconfig.WithConsumerNamespace(ctx, app.Namespace)
-	// Under authentication the user it runs as, which a cross-namespace config read is reviewed for.
+	// Under authentication the render runs as the user the Application runs as: the one a
+	// cross-namespace config read is reviewed for, and the one ref-objects are read as. A
+	// signature not bound to the Application is dropped from a copy first, so no part of the
+	// render acts as an identity the controller would not, and the admitted object is left as is.
+	rendered := app
 	if utilfeature.DefaultMutableFeatureGate.Enabled(features.AuthenticateApplication) {
-		ctx = velaconfig.WithConsumerUser(ctx, auth.GetUserInfoInAnnotation(&app.ObjectMeta))
+		rendered = app.DeepCopy()
+		auth.DropUnboundIdentity(rendered)
+		ctx = velaconfig.WithConsumerUser(ctx, auth.GetUserInfoInAnnotation(&rendered.ObjectMeta))
 	}
+	// The Application the render is for, which a template may not substitute (vela/helm).
+	ctx = auth.WithApplicationIdentity(ctx, rendered)
+	// A use the render makes of an old behaviour a --legacy-* flag at audit keeps is logged
+	// with this Application's name. No Event: the object may not exist yet, and the
+	// controller reports the same use on it when it renders.
+	ctx = legacy.WithSubject(ctx, nil, app)
 	// try to generate an app file
 	cli := &appRevBypassCacheClient{Client: h.Client}
 	appParser := appfile.NewApplicationParser(cli)
@@ -162,13 +180,32 @@ func (h *ValidatingHandler) ValidateComponents(ctx context.Context, app *v1beta1
 	// Application, which the provider would otherwise fetch from a remote
 	// registry while the apiserver holds this request open. See
 	// validation.WithValidationOnly.
-	af, err := appParser.GenerateAppFile(validation.WithValidationOnly(ctx), app)
+	af, err := appParser.GenerateAppFile(validation.WithValidationOnly(ctx), rendered)
 	if err != nil {
 		componentErrs = append(componentErrs, field.Invalid(field.NewPath("spec"), app, err.Error()))
 		// cannot generate appfile, no need to validate further
 		return componentErrs
 	}
-	af.PolicyContext = h.policyContextView(ctx, app, af)
+	af.PolicyContext = h.policyContextView(ctx, rendered, af)
+	// An Application with large parameters is rendered first in the bounded
+	// evaluator; the render below then runs as before.
+	if err := webhookutils.GuardApplication(ctx, rendered, af); err != nil {
+		msg := "rendering the components with their properties: " + err.Error()
+		// A budget refusal says what was rendered itself.
+		var budget *webhookutils.ApplicationBudgetError
+		if stderrors.As(err, &budget) {
+			msg = err.Error()
+		}
+		return append(componentErrs, field.Invalid(field.NewPath("spec"), app.Name, msg))
+	}
+	// The render takes memory in proportion to the parameters, so how many run
+	// at once is bounded too. Only the components it renders count.
+	release, err := webhookutils.AcquireApplicationRender(ctx, rendered, af)
+	if err != nil {
+		return append(componentErrs, field.Invalid(field.NewPath("spec"), app.Name,
+			"rendering the components with their properties: "+err.Error()))
+	}
+	defer release()
 	if err := appParser.ValidateCUESchematicAppfile(ctx, af); err != nil {
 		componentErrs = append(componentErrs, field.Invalid(field.NewPath("schematic"), app, conciseSchematicError(err)))
 	}
@@ -185,113 +222,13 @@ func conciseSchematicError(err error) string {
 
 // checkDefinitionPermission checks if user has permission to access a definition in either system namespace or app namespace
 func (h *ValidatingHandler) checkDefinitionPermission(ctx context.Context, req admission.Request, resource, definitionType, appNamespace string) (bool, error) {
-	// A pinned type names a definition and the revision to render it from -
-	// webservice@v1. The definition is the object RBAC is written against, and
-	// the revision is a DefinitionRevision under a different name entirely, so
-	// asking for an object called "webservice@v1" denies every pinned binding.
-	definitionType = baseDefinitionName(definitionType)
-
-	canGetIn := func(namespace string) (bool, error) {
-		return auth.UserCan(ctx, h.Client, req.UserInfo, authv1.ResourceAttributes{
-			Verb: "get", Group: "core.oam.dev", Version: "v1beta1", Resource: resource, Namespace: namespace, Name: definitionType,
-		})
-	}
-
-	// Check permission in vela-system namespace first since most definitions are there
-	// This optimizes for the common case and reduces API calls
-	allowedInSystem, err := canGetIn(oam.SystemDefinitionNamespace)
-	if err != nil {
-		return false, fmt.Errorf("failed to check %s permission in system namespace: %w", resource, err)
-	}
-
-	if allowedInSystem {
-		// User has permission in system namespace
-		// Verify the definition actually exists in vela-system
-		if exists, err := h.definitionExistsInNamespace(ctx, resource, definitionType, oam.SystemDefinitionNamespace); err != nil {
-			klog.Errorf("Failed to check if %s %q exists in vela-system: %v", resource, definitionType, err)
-			// On error checking existence, propagate the error so caller can distinguish system failures from permission denials
-			return false, err
-		} else if !exists {
-			klog.V(4).Infof("%s %q does not exist in vela-system, checking app namespace", resource, definitionType)
-			// Definition doesn't exist in vela-system, fall through to check app namespace
-		} else {
-			// Definition exists in vela-system and user has permission
-			return true, nil
-		}
-	}
-
-	// If not in system namespace and app namespace is different, check app namespace
-	if appNamespace != oam.SystemDefinitionNamespace {
-		allowedInApp, err := canGetIn(appNamespace)
-		if err != nil {
-			return false, fmt.Errorf("failed to check %s permission in namespace %s: %w", resource, appNamespace, err)
-		}
-
-		if allowedInApp {
-			// User has permission in app namespace
-			// But we need to verify the definition actually exists in the app namespace
-			// to prevent users with wildcard permissions from using definitions that only exist in vela-system
-			if exists, err := h.definitionExistsInNamespace(ctx, resource, definitionType, appNamespace); err != nil {
-				klog.V(4).Infof("Failed to check if %s %q exists in namespace %q: %v", resource, definitionType, appNamespace, err)
-				// On error checking existence, propagate the error
-				return false, err
-			} else if !exists {
-				klog.V(4).Infof("%s %q does not exist in namespace %q, denying access", resource, definitionType, appNamespace)
-				return false, nil
-			}
-			// Definition exists and user has permission
-			return true, nil
-		}
-	}
-
-	// User doesn't have permission in either namespace
-	return false, nil
+	return appfile.UserCanGetDefinition(ctx, h.Client, req.UserInfo, resource, definitionType, appNamespace)
 }
 
 // baseDefinitionName strips the revision a type may pin, leaving the definition
 // name. Types carrying no version are returned unchanged.
 func baseDefinitionName(definitionType string) string {
 	return velacache.BaseTypeName(definitionType)
-}
-
-// definitionExistsInNamespace checks if a definition actually exists in the specified namespace
-func (h *ValidatingHandler) definitionExistsInNamespace(ctx context.Context, resource, name, namespace string) (bool, error) {
-	// Determine the object type based on the resource
-	var obj client.Object
-	switch resource {
-	case "componentdefinitions":
-		obj = &v1beta1.ComponentDefinition{}
-	case "traitdefinitions":
-		obj = &v1beta1.TraitDefinition{}
-	case "policydefinitions":
-		obj = &v1beta1.PolicyDefinition{}
-	case "workflowstepdefinitions":
-		obj = &v1beta1.WorkflowStepDefinition{}
-	case "sourcedefinitions":
-		u := &unstructured.Unstructured{}
-		u.SetGroupVersionKind(schema.GroupVersionKind{
-			Group:   v1beta1.Group,
-			Version: v1beta1.Version,
-			Kind:    "SourceDefinition",
-		})
-		obj = u
-	default:
-		return false, fmt.Errorf("unknown resource type: %s", resource)
-	}
-
-	// Try to get the definition from the namespace
-	key := client.ObjectKey{Name: name, Namespace: namespace}
-	if err := h.Client.Get(ctx, key, obj); err != nil {
-		if !errors.IsNotFound(err) {
-			// Handle other errors than not found
-			return false, err
-		}
-		// Definition not found
-		return false, nil
-	}
-
-	// Definition exists
-	return true, nil
 }
 
 // workflowStepLocation represents the location of a workflow step
@@ -308,6 +245,10 @@ type definitionUsage struct {
 	policyTypes       map[string][]int
 	workflowStepTypes map[string][]workflowStepLocation
 	sourceTypes       map[string][]int
+	// overrideComponentTypes and overrideTraitTypes are the types override
+	// policies set, by the path each is set at.
+	overrideComponentTypes map[string][]*field.Path
+	overrideTraitTypes     map[string][]*field.Path
 }
 
 // collectDefinitionUsage collects all unique definition types and their locations in the application
@@ -358,8 +299,37 @@ func collectDefinitionUsage(app *v1beta1.Application) *definitionUsage {
 	for i, source := range app.Spec.Sources {
 		usage.sourceTypes[source.Type] = append(usage.sourceTypes[source.Type], i)
 	}
+	usage.overrideComponentTypes, usage.overrideTraitTypes = overrideTypes(app)
 
 	return usage
+}
+
+// overrideTypes collects the component and trait types the Application's
+// override policies set, with the path of each. A policy whose properties do
+// not decode is left to the policy's own validation.
+func overrideTypes(app *v1beta1.Application) (map[string][]*field.Path, map[string][]*field.Path) {
+	comps, traits := map[string][]*field.Path{}, map[string][]*field.Path{}
+	for i, p := range app.Spec.Policies {
+		if p.Type != v1alpha1.OverridePolicyType || p.Properties == nil {
+			continue
+		}
+		spec := &v1alpha1.OverridePolicySpec{}
+		if err := json.Unmarshal(p.Properties.Raw, spec); err != nil {
+			continue
+		}
+		base := field.NewPath("spec", "policies").Index(i).Child("properties", "components")
+		for j, c := range spec.Components {
+			if c.Type != "" {
+				comps[c.Type] = append(comps[c.Type], base.Index(j).Child("type"))
+			}
+			for k, t := range c.Traits {
+				if t.Type != "" {
+					traits[t.Type] = append(traits[t.Type], base.Index(j).Child("traits").Index(k).Child("type"))
+				}
+			}
+		}
+	}
+	return comps, traits
 }
 
 // processDefinitionPermissionCheck handles the common logic for processing permission check results
@@ -452,16 +422,29 @@ func (h *ValidatingHandler) permitDefinition(ctx context.Context, req admission.
 		}
 		return ferrs
 	}
-	resolved, err := appfile.ResolveCrateType(ctx, h.Client, defType, capType)
+	resolution, err := appfile.ResolveType(ctx, h.Client, defType, capType)
 	if err != nil {
 		return toFieldErrs(err.Error())
 	}
+	resolved := resolution.Name
 	// Permission is checked before existence, deliberately. Resolution has to
 	// come first so the check runs against the installed name rather than the
 	// "s3/v1/bucket" spelling, but reporting existence to a caller who has no
 	// permission on the definition would hand them an existence oracle they
-	// did not have before type resolution was introduced.
+	// did not have before type resolution was introduced. A refused redirect
+	// names where the type is redirected, which the admission warnings say to
+	// anyone anyway, and nothing about whether that definition is installed.
 	allowed, permErr := h.checkDefinitionPermission(ctx, req, defInfo.GVR.Resource, resolved, appNamespace)
+	if permErr == nil && !allowed && resolution.ReplacedBy != "" {
+		klog.Infof("User %q does not have permission to access %s %q, which %q is redirected to",
+			req.UserInfo.Username, defInfo.Kind, resolved, defType)
+		refusal := appfile.TypeReplacement{Type: defType, ReplacedBy: resolution.ReplacedBy}.Refusal(req.UserInfo.Username)
+		ferrs := make(field.ErrorList, len(fieldPaths))
+		for i, fp := range fieldPaths {
+			ferrs[i] = field.Forbidden(fp, refusal)
+		}
+		return ferrs
+	}
 	if permErrs := h.processDefinitionPermissionCheck(allowed, permErr, req, defInfo.Kind, resolved, appNamespace, fieldPaths); len(permErrs) > 0 {
 		return permErrs
 	}
@@ -484,6 +467,8 @@ func capTypeFromDefinitionType(definitionType reflect.Type) types.CapType {
 		return types.TypePolicy
 	case reflect.TypeOf(v1beta1.WorkflowStepDefinition{}):
 		return types.TypeWorkflowStep
+	case reflect.TypeOf(v1beta1.SourceDefinition{}):
+		return types.TypeSource
 	default:
 		return types.TypeComponentDefinition
 	}
@@ -529,12 +514,13 @@ func (h *ValidatingHandler) ValidateDefinitionPermissions(ctx context.Context, a
 		func(locations interface{}) []*field.Path {
 			return workflowStepTypePaths(locations.([]workflowStepLocation))
 		})...)
-	for sourceType, indices := range usage.sourceTypes {
-		allowed, err := h.checkDefinitionPermission(ctx, req, "sourcedefinitions", sourceType, app.Namespace)
-		fieldPaths := sourceTypePaths(indices)
-		errs = append(errs, h.processDefinitionPermissionCheck(
-			allowed, err, req, "SourceDefinition", sourceType, app.Namespace, fieldPaths)...)
-	}
+
+	// Validate SourceDefinitions
+	errs = append(errs, h.validateDefinitions(ctx, req, app.Namespace,
+		reflect.TypeOf(v1beta1.SourceDefinition{}), usage.sourceTypes,
+		func(indices interface{}) []*field.Path {
+			return sourceTypePaths(indices.([]int))
+		})...)
 
 	// What the Application reaches through references is checked as if it were named inline,
 	// and the requester must be able to read each object it reaches it through: the controller
@@ -585,6 +571,22 @@ func (h *ValidatingHandler) ValidateAnnotations(ctx context.Context, app, oldApp
 		annotationsErrs = append(annotationsErrs, field.Forbidden(
 			field.NewPath("metadata", "annotations").Key(oam.AnnotationSkipGlobalPolicies),
 			"global platform policies are mandatory; applications cannot opt out of them"))
+	}
+
+	// app.oam.dev/restart-workflow: a recurring interval below oam.MinWorkflowRestartInterval
+	// changed or added on update is refused here, where the author sees why. A value already
+	// stored is carried forward, so an Application admitted before this check stays updatable
+	// (by the controller as well); the controller treats it as the minimum. On create it is
+	// admitted with a warning (workflowRestartWarnings) for the same reason: a create cannot be
+	// told from the restore or GitOps replace of an Application stored with that value. A
+	// malformed value is admitted with a warning; the controller ignores it.
+	if v, changed := workflowRestartChanged(app, oldApp); changed && oldApp != nil {
+		if restart, err := oam.ParseWorkflowRestart(v); err == nil {
+			if err := restart.CheckMinimum(); err != nil {
+				annotationsErrs = append(annotationsErrs, field.Invalid(
+					field.NewPath("metadata", "annotations").Key(oam.AnnotationWorkflowRestart), v, err.Error()))
+			}
+		}
 	}
 
 	hasPublishVersion := app.Annotations[oam.AnnotationPublishVersion]
@@ -665,6 +667,125 @@ func (h *ValidatingHandler) dispatcherInstallsInto(ctx context.Context, obj meta
 	return dispatcher.Annotations[oam.AnnotationCrateInstallNamespace]
 }
 
+// maxTraitsPerComponent bounds the traits on one component. Every check and render that walks
+// traits does work per trait (conflict checks, permission checks, expression plans, and a render
+// whose context grows with them), so a component with 30,000 plain traits ran the whole webhook
+// timeout and failed as an InternalError. Components carry a handful of traits; at the default
+// admission budgets about 800 property-less traits already exceed the render's 5s time budget
+// (their render is quadratic: 2,000 took 34s in-process), so 1,000 refuses nothing admission
+// could admit at its defaults, and fails fast with a clear message instead. The traits a policy
+// patch adds count too (validatePatchedTraitCounts), and the controller's deploy step refuses a
+// patch past it (envbinding.PatchComponents), so the cap holds for the rendered component.
+const maxTraitsPerComponent = envbinding.MaxTraitsPerComponent
+
+// validateTraitCounts refuses a component with more than maxTraitsPerComponent traits. Ratcheted
+// on update: a component stored with more (before the cap existed) may still be updated as long
+// as it gains no trait, so its Application does not become frozen.
+func validateTraitCounts(app, oldApp *v1beta1.Application) field.ErrorList {
+	var errs field.ErrorList
+	for i, comp := range app.Spec.Components {
+		n := len(comp.Traits)
+		if n <= maxTraitsPerComponent {
+			continue
+		}
+		if oldApp != nil && n <= storedTraitCount(oldApp, comp.Name) {
+			continue
+		}
+		errs = append(errs, field.TooMany(field.NewPath("spec", "components").Index(i).Child("traits"), n, maxTraitsPerComponent))
+	}
+	return errs
+}
+
+// patchedTraitRefusal is a policy patch of an Application that takes a component past
+// maxTraitsPerComponent: where it is, its key (policy, env and component names) and the refusal.
+type patchedTraitRefusal struct {
+	path *field.Path
+	key  string
+	err  *envbinding.TraitCountError
+}
+
+// patchedTraitRefusals applies app's inline override policies, in order and each to what the
+// ones before it made, and each env of its env-binding policies to its components, as the
+// controller's deploy step does, and returns the patches refused for the traits they add. A
+// deploy step applies a subset of the override policies, or ones the workflow names, and the
+// controller refuses a patch past the cap on its own; this tells the author at admission. A
+// policy whose properties do not decode, or whose patch fails for another reason, is left to the
+// policy's own validation.
+func patchedTraitRefusals(app *v1beta1.Application) []patchedTraitRefusal {
+	var out []patchedTraitRefusal
+	comps := app.Spec.Components
+	for i, p := range app.Spec.Policies {
+		if p.Properties == nil {
+			continue
+		}
+		path := field.NewPath("spec", "policies").Index(i).Child("properties")
+		switch p.Type {
+		case v1alpha1.OverridePolicyType:
+			spec := &v1alpha1.OverridePolicySpec{}
+			if err := json.Unmarshal(p.Properties.Raw, spec); err != nil {
+				continue
+			}
+			patched, err := envbinding.PatchComponents(comps, spec.Components, nil)
+			var tooMany *envbinding.TraitCountError
+			if stderrors.As(err, &tooMany) {
+				out = append(out, patchedTraitRefusal{path: path, key: p.Name + "/" + tooMany.Component, err: tooMany})
+				continue
+			}
+			if err == nil {
+				comps = patched
+			}
+		case v1alpha1.EnvBindingPolicyType:
+			spec := &v1alpha1.EnvBindingSpec{}
+			if err := json.Unmarshal(p.Properties.Raw, spec); err != nil {
+				continue
+			}
+			for j, env := range spec.Envs {
+				_, err := envbinding.PatchComponents(app.Spec.Components, env.Patch.Components, nil)
+				var tooMany *envbinding.TraitCountError
+				if stderrors.As(err, &tooMany) {
+					out = append(out, patchedTraitRefusal{path: path.Child("envs").Index(j), key: p.Name + "/" + env.Name + "/" + tooMany.Component, err: tooMany})
+				}
+			}
+		}
+	}
+	return out
+}
+
+// validatePatchedTraitCounts refuses an Application whose policy patches take a component past
+// maxTraitsPerComponent (patchedTraitRefusals). Ratcheted on update as validateTraitCounts is: a
+// refusal the stored Application has too, for the same policy and component and with as many
+// traits or more, is let through, so an Application stored with such a policy is not frozen.
+func validatePatchedTraitCounts(app, oldApp *v1beta1.Application) field.ErrorList {
+	refusals := patchedTraitRefusals(app)
+	if len(refusals) == 0 {
+		return nil
+	}
+	stored := map[string]int{}
+	if oldApp != nil {
+		for _, r := range patchedTraitRefusals(oldApp) {
+			stored[r.key] = max(stored[r.key], r.err.Count)
+		}
+	}
+	var errs field.ErrorList
+	for _, r := range refusals {
+		if n, ok := stored[r.key]; ok && r.err.Count <= n {
+			continue
+		}
+		errs = append(errs, field.Invalid(r.path, r.err.Count, r.err.Error()))
+	}
+	return errs
+}
+
+// storedTraitCount is how many traits app's component name has, 0 if it has none.
+func storedTraitCount(app *v1beta1.Application, name string) int {
+	for _, c := range app.Spec.Components {
+		if c.Name == name {
+			return len(c.Traits)
+		}
+	}
+	return 0
+}
+
 // ValidateTraitConflicts validates TraitDefinition.spec.conflictsWith for traits
 // attached to the same component. Kept outside ValidateComponents so it still
 // runs when sharding skips component schematic validation.
@@ -691,25 +812,60 @@ func (h *ValidatingHandler) ValidateTraitConflicts(ctx context.Context, app *v1b
 		return def, nil
 	}
 
+	// Resolve each distinct type string and definition once: a component may repeat one trait
+	// type many times, and every copy resolves to the same definition.
+	type resolvedType struct {
+		name string
+		err  error
+	}
+	resolveCache := make(map[string]resolvedType)
+	inheritedCache := make(map[string]*v1beta1.TraitDefinition)
+
 	for compIdx, comp := range app.Spec.Components {
 		if len(comp.Traits) < 2 {
 			continue
 		}
 
-		type attachedTrait struct {
-			traitIdx int
-			def      *v1beta1.TraitDefinition
+		// Group the component's traits by resolved definition, in order of first appearance.
+		// Conflicts are a property of definitions, so comparing each distinct pair of
+		// definitions once (and each definition with itself when it appears twice) finds
+		// every conflict the trait pairs would, in time linear in the trait count.
+		type traitGroup struct {
+			def    *v1beta1.TraitDefinition
+			first  int // index of the group's first trait
+			second int // index of its second trait, or -1
 		}
-		var attached []attachedTrait
+		var groups []*traitGroup
+		groupOf := make(map[string]*traitGroup)
 		for i, trait := range comp.Traits {
+			if err := ctx.Err(); err != nil {
+				return append(errs, field.InternalError(
+					field.NewPath("spec", "components").Index(compIdx).Child("traits"),
+					fmt.Errorf("trait conflict validation stopped: %w", err)))
+			}
 			// Resolve Form 1/2/3 type strings to the installed Kubernetes name before
 			// looking up the TraitDefinition. On resolution error (invalid syntax,
 			// ambiguous) we skip this trait: type existence is validated elsewhere and
 			// we must not block admission solely because conflict detection can't run.
-			resolved, err := appfile.ResolveCrateType(defCtx, h.Client, trait.Type, types.TypeTrait)
-			if err != nil {
+			r, ok := resolveCache[trait.Type]
+			if !ok {
+				r.name, r.err = appfile.ResolveCrateType(defCtx, h.Client, trait.Type, types.TypeTrait)
+				resolveCache[trait.Type] = r
+			}
+			if r.err != nil {
 				continue
 			}
+			resolved := r.name
+			if g, ok := groupOf[resolved]; ok {
+				if g.second < 0 {
+					g.second = i
+				}
+				continue
+			}
+			// Later copies of this definition join its group; one that fails to resolve
+			// or is missing is reported (or skipped) once, by its first copy.
+			g := &traitGroup{first: i, second: -1}
+			groupOf[resolved] = g
 			def, err := getTraitDefinition(resolved)
 			if err != nil {
 				// Fail closed so unresolved definitions cannot bypass conflict checks, but
@@ -720,24 +876,41 @@ func (h *ValidatingHandler) ValidateTraitConflicts(ctx context.Context, app *v1b
 					err))
 				continue
 			}
-			if def != nil {
-				def, err = withInheritedConflicts(def, getTraitDefinition)
+			if def == nil {
+				continue
+			}
+			inherited, ok := inheritedCache[resolved]
+			if !ok {
+				inherited, err = withInheritedConflicts(def, getTraitDefinition)
 				if err != nil {
 					errs = append(errs, field.InternalError(
 						field.NewPath("spec", "components").Index(compIdx).Child("traits").Index(i).Child("type"), err))
 					continue
 				}
-				attached = append(attached, attachedTrait{traitIdx: i, def: def})
+				inheritedCache[resolved] = inherited
 			}
+			g.def = inherited
+			groups = append(groups, g)
 		}
 
-		for i := 0; i < len(attached); i++ {
-			for j := i + 1; j < len(attached); j++ {
-				first, second := attached[i], attached[j]
+		for i, first := range groups {
+			if err := ctx.Err(); err != nil {
+				return append(errs, field.InternalError(
+					field.NewPath("spec", "components").Index(compIdx).Child("traits"),
+					fmt.Errorf("trait conflict validation stopped: %w", err)))
+			}
+			// A definition that matches its own rules conflicts with a second copy of itself.
+			if first.second >= 0 && traitConflictsWith(first.def, first.def) {
+				errs = append(errs, field.Invalid(
+					field.NewPath("spec", "components").Index(compIdx).Child("traits").Index(first.second).Child("type"),
+					first.def.Name,
+					fmt.Sprintf("trait %q conflicts with trait %q on component %q", first.def.Name, first.def.Name, comp.Name)))
+			}
+			for _, second := range groups[i+1:] {
 				// Matching is unidirectional: either side declaring the other is enough.
 				if traitConflictsWith(first.def, second.def) || traitConflictsWith(second.def, first.def) {
 					errs = append(errs, field.Invalid(
-						field.NewPath("spec", "components").Index(compIdx).Child("traits").Index(second.traitIdx).Child("type"),
+						field.NewPath("spec", "components").Index(compIdx).Child("traits").Index(second.first).Child("type"),
 						second.def.Name,
 						fmt.Sprintf("trait %q conflicts with trait %q on component %q", first.def.Name, second.def.Name, comp.Name)))
 				}
@@ -846,9 +1019,17 @@ func traitConflictRuleMatches(rule string, target *v1beta1.TraitDefinition) bool
 // the reason the phases are named in the errors they produce.
 func (h *ValidatingHandler) ValidateCreate(ctx context.Context, app *v1beta1.Application, req admission.Request) (field.ErrorList, []string) {
 	// First, before anything reads or compiles the Application's CUE.
+	if errs := validateTraitCounts(app, nil); len(errs) > 0 {
+		return errs, nil
+	}
 	if errs := ValidateCUEDepth(app); len(errs) > 0 {
 		return errs, nil
 	}
+	// After the depth check, since it merges the policies' JSON.
+	if errs := validatePatchedTraitCounts(app, nil); len(errs) > 0 {
+		return errs, nil
+	}
+	h = h.withCarriedDefinitions(app)
 	if errs := h.ValidateEarlierTrackers(ctx, app); len(errs) > 0 {
 		return errs, nil
 	}
@@ -865,29 +1046,90 @@ func (h *ValidatingHandler) ValidateCreate(ctx context.Context, app *v1beta1.App
 //
 // Nothing here evaluates a template or resolves a source, so it is cheap and has
 // no side effects.
+//
+// A requester refused the definitions the Application uses gets only the refusals. The content
+// checks read definitions with the webhook's own identity and quote them, so run for someone who
+// may not use those definitions they would say what the definitions are, and whether they exist.
 func (h *ValidatingHandler) validateSoundness(ctx context.Context, app, oldApp *v1beta1.Application, req admission.Request) (field.ErrorList, []string) {
-	errs := h.validateRequester(ctx, app, oldApp, req)
+	errs, refusedDefinitions := h.validateRequester(ctx, app, oldApp, req)
+	if refusedDefinitions {
+		return errs, nil
+	}
 	contentErrs, warnings := h.validateContent(ctx, app, oldApp)
-	return append(errs, contentErrs...), warnings
+	return append(errs, contentErrs...), append(workflowRestartWarnings(app, oldApp), warnings...)
+}
+
+// workflowRestartChanged returns app's app.oam.dev/restart-workflow value and whether it is set and
+// new on create, or added or changed on update.
+func workflowRestartChanged(app, oldApp *v1beta1.Application) (string, bool) {
+	v, ok := app.Annotations[oam.AnnotationWorkflowRestart]
+	if !ok {
+		return "", false
+	}
+	if oldApp == nil {
+		return v, true
+	}
+	oldV, hadOld := oldApp.Annotations[oam.AnnotationWorkflowRestart]
+	return v, !hadOld || oldV != v
+}
+
+// workflowRestartWarnings warns about a new or changed app.oam.dev/restart-workflow value the
+// controller cannot parse and so ignores, and, on create, about a recurring interval below the
+// minimum, which the controller raises to it. They are warnings, not refusals, so a typo does
+// not block an otherwise valid write, nor a short interval the restore or GitOps replace of a
+// stored Application.
+func workflowRestartWarnings(app, oldApp *v1beta1.Application) []string {
+	v, changed := workflowRestartChanged(app, oldApp)
+	if !changed {
+		return nil
+	}
+	restart, err := oam.ParseWorkflowRestart(v)
+	if err != nil {
+		return []string{fmt.Sprintf("metadata.annotations[%s]: %v; the controller will ignore it", oam.AnnotationWorkflowRestart, err)}
+	}
+	if oldApp == nil && restart.BelowMinimum() {
+		return []string{fmt.Sprintf("metadata.annotations[%s]: %v; the controller raises it to %s",
+			oam.AnnotationWorkflowRestart, restart.CheckMinimum(), oam.MinWorkflowRestartInterval)}
+	}
+	return nil
 }
 
 // validateRequester runs the soundness checks that turn on who is asking: whether they may set
 // the annotations they set, use the definitions the Application names, and install the addons
-// its addon components name.
-func (h *ValidatingHandler) validateRequester(ctx context.Context, app, oldApp *v1beta1.Application, req admission.Request) field.ErrorList {
-	errs := h.ValidateAnnotations(ctx, app, oldApp, req)
-	errs = append(errs, h.ValidateDefinitionPermissions(ctx, app, req)...)
-	return append(errs, h.ValidateAddonInstallers(ctx, app, req)...)
+// and crates its components name. refusedDefinitions reports that the definition-permission check
+// refused the requester (a definition, or an object it reaches the definitions through); the
+// installer check is then skipped, since whether a refused definition installs anything is
+// itself something about it. Only a Forbidden error is a refusal; after any other, such as a
+// type that does not resolve, the other checks still run.
+func (h *ValidatingHandler) validateRequester(ctx context.Context, app, oldApp *v1beta1.Application, req admission.Request) (errs field.ErrorList, refusedDefinitions bool) {
+	errs = h.ValidateAnnotations(ctx, app, oldApp, req)
+	permissionErrs := h.ValidateDefinitionPermissions(ctx, app, req)
+	errs = append(errs, permissionErrs...)
+	for _, e := range permissionErrs {
+		if e.Type == field.ErrorTypeForbidden {
+			return errs, true
+		}
+	}
+	return append(errs, h.ValidateInstallers(ctx, app, oldApp, req)...), false
 }
 
 // validateContent runs the soundness checks on what the Application says.
 func (h *ValidatingHandler) validateContent(ctx context.Context, app, oldApp *v1beta1.Application) (field.ErrorList, []string) {
 	errs, warnings := h.ValidateDefinitionRestrictions(ctx, app, oldApp)
-	errs = append(errs, h.ValidateSources(ctx, app)...)
+	errs = append(errs, h.validateSources(ctx, app, oldApp)...)
+	errs = append(errs, h.ValidatePolicyPatchTypes(ctx, app)...)
 	errs = append(errs, h.ValidateAbstractTypes(ctx, app)...)
+	errs = append(errs, h.ValidatePendingDefinitions(ctx, app)...)
+	deprecatedErrs, deprecated := h.ValidateDeprecatedDefinitions(ctx, app, oldApp)
+	errs = append(errs, deprecatedErrs...)
+	warnings = append(warnings, deprecated...)
+	warnings = append(warnings, h.ValidateReplacedTypes(ctx, app)...)
 	errs = append(errs, h.ValidateWorkflow(ctx, app)...)
 	errs = append(errs, h.ValidateComponentNames(ctx, app)...)
 	errs = append(errs, h.ValidateTraitConflicts(ctx, app)...)
+	appliesToErrs, appliesToWarnings := h.ValidateTraitAppliesTo(ctx, app, oldApp)
+	errs = append(errs, appliesToErrs...)
+	warnings = append(warnings, appliesToWarnings...)
 	return errs, warnings
 }
 
@@ -909,17 +1151,29 @@ func (h *ValidatingHandler) validateRendering(ctx context.Context, app *v1beta1.
 // problem is returned as a warning. The checks on who is asking, and any spec change, are
 // enforced in full.
 func (h *ValidatingHandler) ValidateUpdate(ctx context.Context, newApp, oldApp *v1beta1.Application, req admission.Request) (field.ErrorList, []string) {
+	// First, with the allowance validateTraitCounts makes for a stored component.
+	if errs := validateTraitCounts(newApp, oldApp); len(errs) > 0 {
+		return errs, nil
+	}
 	// First, and with no allowance for an unchanged spec: the controller compiles this CUE on
 	// every reconcile, so it is never let through.
 	if errs := ValidateCUEDepth(newApp); len(errs) > 0 {
 		return errs, nil
 	}
+	if errs := validatePatchedTraitCounts(newApp, oldApp); len(errs) > 0 {
+		return errs, nil
+	}
+	h = h.withCarriedDefinitions(newApp)
 	// A definition removed since is no rule that changed: the Application can no longer render,
 	// so its update is validated in full.
 	specUnchanged := apiequality.Semantic.DeepEqual(newApp.Spec, oldApp.Spec) && !h.usesMissingDefinition(ctx, newApp)
-	errs := h.validateRequester(ctx, newApp, oldApp, req)
+	errs, refusedDefinitions := h.validateRequester(ctx, newApp, oldApp, req)
+	if refusedDefinitions {
+		return errs, nil // only the refusals, as on create
+	}
 	errs = append(errs, h.ValidateImmutableFields(ctx, newApp, oldApp)...)
 	contentErrs, warnings := h.validateContent(ctx, newApp, oldApp)
+	warnings = append(workflowRestartWarnings(newApp, oldApp), warnings...)
 	contentErrs, stored := withoutStoredProblems(contentErrs, specUnchanged, func() field.ErrorList {
 		storedErrs, _ := h.validateContent(ctx, oldApp, oldApp)
 		return storedErrs
@@ -928,6 +1182,12 @@ func (h *ValidatingHandler) ValidateUpdate(ctx context.Context, newApp, oldApp *
 	warnings = append(warnings, stored...)
 	if len(errs) > 0 {
 		return errs, warnings
+	}
+	if specUnchanged {
+		// The stored Application below has the same spec, so the bounded
+		// child's answer for the new one serves for it too when it renders
+		// the same payload (its labels and annotations are the same).
+		ctx = webhookutils.WithApplicationGuardMemo(ctx)
 	}
 	renderErrs, stored := withoutStoredProblems(h.validateRendering(ctx, newApp), specUnchanged, func() field.ErrorList {
 		return h.validateRendering(ctx, oldApp)

@@ -19,6 +19,7 @@ package traitdefinition
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -40,6 +41,7 @@ import (
 
 	"github.com/oam-dev/kubevela/apis/core.oam.dev/common"
 	"github.com/oam-dev/kubevela/apis/core.oam.dev/v1beta1"
+	"github.com/oam-dev/kubevela/pkg/crate/naming"
 )
 
 var handler ValidatingHandler
@@ -362,6 +364,12 @@ func TestHandleValidatesIdentityFields(t *testing.T) {
 			ObjectMeta: metav1.ObjectMeta{Name: "identity-trait", Namespace: "vela-system"},
 			Spec:       v1beta1.TraitDefinitionSpec{Crate: crate, APIVersion: apiVersion},
 		}
+		if def.Spec.Crate != "" && def.Spec.APIVersion != "" {
+			short := def.Name
+			def.Name = naming.DefinitionName(def.Spec.Crate, def.Spec.APIVersion, short)
+			def.Labels = naming.IdentityLabels(def.Spec.Crate, def.Spec.APIVersion, short)
+			def.Annotations = map[string]string{naming.AnnoFullNameKey: naming.FullName(def.Spec.Crate, def.Spec.APIVersion, short)}
+		}
 		raw, err := json.Marshal(def)
 		require.NoError(t, err)
 		return admission.Request{AdmissionRequest: admissionv1.AdmissionRequest{
@@ -451,5 +459,59 @@ func TestHandleValidatesConflictsWith(t *testing.T) {
 		resp := h.Handle(context.Background(), build(admissionv1.Update, []string{"labelSelector:@@@"}))
 		require.False(t, resp.Allowed)
 		require.Contains(t, resp.Result.Message, `invalid spec.conflictsWith rule "labelSelector:@@@"`)
+	})
+}
+
+func TestHandleValidatesAppliesToComponents(t *testing.T) {
+	sc := runtime.NewScheme()
+	require.NoError(t, v1beta1.SchemeBuilder.AddToScheme(sc))
+	h := &ValidatingHandler{
+		Decoder: admission.NewDecoder(sc),
+		Client:  fake.NewClientBuilder().WithScheme(sc).Build(),
+	}
+
+	build := func(op admissionv1.Operation, components []string) admission.Request {
+		def := &v1beta1.TraitDefinition{
+			TypeMeta:   metav1.TypeMeta{Kind: "TraitDefinition", APIVersion: "core.oam.dev/v1beta1"},
+			ObjectMeta: metav1.ObjectMeta{Name: "web-ingress", Namespace: "vela-system"},
+			Spec:       v1beta1.TraitDefinitionSpec{AppliesToComponents: components},
+		}
+		raw, err := json.Marshal(def)
+		require.NoError(t, err)
+		return admission.Request{AdmissionRequest: admissionv1.AdmissionRequest{
+			UID:       "test-uid",
+			Operation: op,
+			Resource: metav1.GroupVersionResource{
+				Group: traitDefGVR.Group, Version: traitDefGVR.Version, Resource: traitDefGVR.Resource,
+			},
+			Object: runtime.RawExtension{Raw: raw},
+		}}
+	}
+
+	t.Run("allows definition names and crate references", func(t *testing.T) {
+		resp := h.Handle(context.Background(), build(admissionv1.Create, []string{"webservice", "team-web", "kit/v1/bucket", "kit-v1-bucket"}))
+		require.True(t, resp.Allowed, "%v", resp.Result)
+	})
+
+	t.Run("refuses a pinned revision", func(t *testing.T) {
+		resp := h.Handle(context.Background(), build(admissionv1.Create, []string{"webservice@v1"}))
+		require.False(t, resp.Allowed)
+		require.Contains(t, resp.Result.Message,
+			`invalid spec.appliesToComponents entry "webservice@v1": list the ComponentDefinition without a revision`)
+	})
+
+	for _, entry := range []string{"Web Service", "kit/v1", "kit/x/bucket", "kit/v1/bucket/extra", ""} {
+		t.Run(fmt.Sprintf("refuses %q", entry), func(t *testing.T) {
+			resp := h.Handle(context.Background(), build(admissionv1.Create, []string{entry}))
+			require.False(t, resp.Allowed)
+			require.Contains(t, resp.Result.Message,
+				fmt.Sprintf(`invalid spec.appliesToComponents entry %q: write a ComponentDefinition name, or <crate>/<line>/<name>`, entry))
+		})
+	}
+
+	t.Run("is checked on update too", func(t *testing.T) {
+		resp := h.Handle(context.Background(), build(admissionv1.Update, []string{"webservice@v1"}))
+		require.False(t, resp.Allowed)
+		require.Contains(t, resp.Result.Message, `invalid spec.appliesToComponents entry "webservice@v1"`)
 	})
 }

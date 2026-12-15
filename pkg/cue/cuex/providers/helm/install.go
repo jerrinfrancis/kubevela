@@ -21,7 +21,6 @@ package helm
 import (
 	"context"
 	"strings"
-	"time"
 
 	"github.com/pkg/errors"
 	"helm.sh/helm/v3/pkg/action"
@@ -31,7 +30,7 @@ import (
 )
 
 // freshInstall performs a helm install with retry logic for orphaned/corrupted state.
-func (p *Provider) freshInstall(ctx context.Context, actionConfig *action.Configuration, ch *chart.Chart, releaseName, releaseNamespace string, values map[string]interface{}, options *RenderOptionsParams, postRenderer *velaLabelPostRenderer, releaseLabels map[string]string, velaCtx *ContextParams) (*release.Release, error) {
+func (p *Provider) freshInstall(ctx context.Context, actionConfig *action.Configuration, ch *chart.Chart, releaseName, releaseNamespace string, values map[string]interface{}, options *RenderOptionsParams, postRenderer helmPostRenderer, releaseLabels map[string]string, velaCtx *ContextParams) (*release.Release, error) {
 	install := p.newInstallAction(actionConfig, releaseName, releaseNamespace, options, postRenderer, releaseLabels)
 
 	klog.Infof("Helm provider [%s]: Installing release %s in namespace %s", velaContextStr(velaCtx), releaseName, releaseNamespace)
@@ -68,7 +67,7 @@ func (p *Provider) freshInstall(ctx context.Context, actionConfig *action.Config
 }
 
 // newInstallAction creates a configured helm install action.
-func (p *Provider) newInstallAction(actionConfig *action.Configuration, releaseName, releaseNamespace string, options *RenderOptionsParams, postRenderer *velaLabelPostRenderer, releaseLabels map[string]string) *action.Install {
+func (p *Provider) newInstallAction(actionConfig *action.Configuration, releaseName, releaseNamespace string, options *RenderOptionsParams, postRenderer helmPostRenderer, releaseLabels map[string]string) *action.Install {
 	install := action.NewInstall(actionConfig)
 	install.ReleaseName = releaseName
 	install.Namespace = releaseNamespace
@@ -77,7 +76,10 @@ func (p *Provider) newInstallAction(actionConfig *action.Configuration, releaseN
 	install.PostRenderer = postRenderer
 	install.CreateNamespace = true
 	install.Labels = releaseLabels
+	install.Description = velaInstallDescription
 	applyCommonInstallOptions(install, options)
+	// After the options: createNamespace can turn creation off, never back on past admission.
+	install.CreateNamespace = install.CreateNamespace && namespaceCreationAdmitted(releaseNamespace)
 	return install
 }
 
@@ -104,7 +106,7 @@ func applyCommonInstallOptions(install *action.Install, opts *RenderOptionsParam
 		install.Wait = true
 	}
 	if opts.Timeout != "" {
-		if d, err := time.ParseDuration(opts.Timeout); err == nil {
+		if d, ok := capHelmTimeout(opts.Timeout); ok {
 			install.Timeout = d
 		}
 	}

@@ -38,6 +38,7 @@ import (
 	"github.com/oam-dev/kubevela/apis/core.oam.dev/v1beta1"
 	"github.com/oam-dev/kubevela/apis/types"
 	"github.com/oam-dev/kubevela/pkg/crate/naming"
+	"github.com/oam-dev/kubevela/pkg/cue/nesting"
 	"github.com/oam-dev/kubevela/pkg/definition/inherit"
 	oamutil "github.com/oam-dev/kubevela/pkg/oam/util"
 )
@@ -71,6 +72,11 @@ type Template struct {
 	WorkflowStepDefinition *v1beta1.WorkflowStepDefinition
 	SourceDefinition       *v1beta1.SourceDefinition
 
+	// ReplacedBy is set when the type named no definition and resolved to
+	// the one declaring it replaces the type: that definition as
+	// Applications name it.
+	ReplacedBy string
+
 	// Ancestors are the definitions this one extends, nearest parent first, in
 	// the form the render engine wants them.
 	Ancestors []inherit.Level
@@ -94,12 +100,25 @@ type Template struct {
 // processing.
 func LoadTemplate(ctx context.Context, cli client.Client, capName string, capType types.CapType, annotations map[string]string) (*Template, error) {
 	ctx = multicluster.WithCluster(ctx, multicluster.Local)
-
-	resolved, err := ResolveCrateType(ctx, cli, capName, capType)
+	resolved, err := ResolveType(ctx, cli, capName, capType)
 	if err != nil {
 		return nil, err
 	}
-	capName = resolved
+	tmpl, err := loadTemplate(ctx, cli, resolved.Name, capType, annotations)
+	if err != nil && kerrors.IsNotFound(err) {
+		if missing := missingCrateDefinition(ctx, cli, capName, capType); missing != nil {
+			return nil, missing
+		}
+	}
+	if err != nil {
+		return nil, err
+	}
+	tmpl.ReplacedBy = resolved.ReplacedBy
+	return tmpl, nil
+}
+
+// loadTemplate loads the template of the definition installed as capName.
+func loadTemplate(ctx context.Context, cli client.Client, capName string, capType types.CapType, annotations map[string]string) (*Template, error) {
 
 	// Application Controller only loads template from ComponentDefinition and TraitDefinition
 	switch capType {
@@ -192,8 +211,98 @@ func LoadTemplateFromRevision(capName string, capType types.CapType, apprev *v1b
 	if apprev == nil {
 		return nil, errors.Errorf("fail to find template for %s as app revision is empty", capName)
 	}
+	written := capName
 	capName, err := resolveRevisionCapabilityName(capName, capType, apprev)
 	if err != nil {
+		return nil, err
+	}
+	if err := checkPinnedRevisionCopy(written, capName, capType, apprev); err != nil {
+		return nil, err
+	}
+	tmpl, err := loadTemplateFromRevision(capName, capType, apprev, mapper)
+	if err != nil {
+		return nil, err
+	}
+	if capName != written {
+		if def := revisionDefinitions(capType, apprev)[capName]; def != nil && ReplacesType(def, written) {
+			tmpl.ReplacedBy = DefinitionReference(def)
+		}
+	}
+	return tmpl, nil
+}
+
+// checkPinnedRevisionCopy refuses to render a pinned type "<name>@v<version>" from a copy of
+// another definition. The live lookup loads only a revision of <name>; an ApplicationRevision
+// recorded before it checked that may hold another definition's revision under the pin, such as
+// "foo-vault" under "foo@vault-v1". A crate type "<crate>/<line>/<name>@v<version>" names the
+// definition "<crate>-<line>-<name>". A recorded definition may replace the type written; that
+// is kept.
+func checkPinnedRevisionCopy(written, capName string, capType types.CapType, apprev *v1beta1.ApplicationRevision) error {
+	base, _, pinned := strings.Cut(written, "@")
+	if !pinned {
+		return nil
+	}
+	if form, crateName, apiVersion, shortName, err := parseTypeRef(base); err == nil && form == 3 {
+		base = naming.DefinitionName(crateName, apiVersion, shortName)
+	}
+	def := revisionDefinitions(capType, apprev)[capName]
+	if def == nil || def.GetName() == "" || def.GetName() == base || ReplacesType(def, written) {
+		return nil
+	}
+	return errors.Errorf("%s recorded in app revision %s is definition %q, not %q: a pinned type renders only a revision of the definition it names",
+		written, apprev.Name, def.GetName(), base)
+}
+
+// revisionDefinitionDepth applies the CUE nesting limit to every string of the definition apprev
+// holds under capName (template, status, health and the rest), as admission does for
+// definitions in the cluster. A revision's definitions are compiled from the revision, which
+// its namespace's users can edit, so an over-deep one is refused here instead of overflowing
+// the controller's stack.
+func revisionDefinitionDepth(capName string, capType types.CapType, apprev *v1beta1.ApplicationRevision) error {
+	var def interface{}
+	switch capType {
+	case types.TypeComponentDefinition, types.TypeWorkload:
+		if cd, ok := apprev.Spec.ComponentDefinitions[capName]; ok {
+			def = cd
+		} else if wd, ok := apprev.Spec.WorkloadDefinitions[capName]; ok {
+			def = wd
+		}
+	case types.TypeTrait:
+		if td, ok := apprev.Spec.TraitDefinitions[capName]; ok {
+			def = td
+		}
+	case types.TypePolicy:
+		if pd, ok := apprev.Spec.PolicyDefinitions[capName]; ok {
+			def = pd
+		}
+	case types.TypeWorkflowStep:
+		if wd, ok := apprev.Spec.WorkflowStepDefinitions[capName]; ok && wd != nil {
+			def = wd
+		}
+	case types.TypeSource:
+		if sd, ok := apprev.Spec.SourceDefinitions[capName]; ok && sd != nil {
+			def = sd
+		}
+	default:
+		return nil
+	}
+	if def == nil {
+		return nil
+	}
+	raw, err := json.Marshal(def)
+	if err != nil {
+		return errors.Wrapf(err, "encode definition [%s] of app revision %s", capName, apprev.Name)
+	}
+	if err := nesting.CheckJSONStrings(raw, nesting.MaxDepth); err != nil {
+		return errors.Wrapf(err, "definition [%s] in app revision %s", capName, apprev.Name)
+	}
+	return nil
+}
+
+// loadTemplateFromRevision loads the template of the definition apprev holds
+// under capName.
+func loadTemplateFromRevision(capName string, capType types.CapType, apprev *v1beta1.ApplicationRevision, mapper meta.RESTMapper) (*Template, error) {
+	if err := revisionDefinitionDepth(capName, capType, apprev); err != nil {
 		return nil, err
 	}
 	switch capType {
@@ -276,6 +385,11 @@ func LoadTemplateFromRevision(capName string, capType types.CapType, apprev *v1b
 
 func resolveRevisionCapabilityName(capName string, capType types.CapType, apprev *v1beta1.ApplicationRevision) (string, error) {
 	capName = verifyRevisionName(capName, capType, apprev)
+	// The revision records what rendered: an unpinned type that a recorded
+	// definition replaces rendered that one, as it resolves on the cluster.
+	if key, ok, err := revisionReplacing(capName, capType, apprev); err != nil || ok {
+		return key, err
+	}
 	if revisionCapabilityExists(capName, capType, apprev) {
 		return capName, nil
 	}
@@ -290,6 +404,17 @@ func resolveRevisionCapabilityName(capName string, capType types.CapType, apprev
 		}
 	}
 	return capName, nil
+}
+
+// revisionPolicyDefinition returns the policy definition an application
+// revision snapshotted for policyType, by its name or its crate reference.
+func revisionPolicyDefinition(apprev *v1beta1.ApplicationRevision, policyType string) (v1beta1.PolicyDefinition, bool) {
+	name, err := resolveRevisionCapabilityName(policyType, types.TypePolicy, apprev)
+	if err != nil {
+		return v1beta1.PolicyDefinition{}, false
+	}
+	def, ok := apprev.Spec.PolicyDefinitions[name]
+	return def, ok
 }
 
 func revisionCapabilityExists(capName string, capType types.CapType, apprev *v1beta1.ApplicationRevision) bool {

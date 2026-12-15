@@ -29,6 +29,7 @@ import (
 	"github.com/pkg/errors"
 	"k8s.io/klog/v2"
 
+	"github.com/oam-dev/kubevela/pkg/cue/nesting"
 	"github.com/oam-dev/kubevela/pkg/oam/util"
 )
 
@@ -60,9 +61,30 @@ type StatusResult struct {
 	Details map[string]string `json:"details,omitempty"`
 }
 
+// tooDeepError is a snippet refused before it is compiled because it nests
+// deeper than nesting.MaxDepth.
+type tooDeepError struct{ err error }
+
+func (e *tooDeepError) Error() string { return e.err.Error() }
+func (e *tooDeepError) Unwrap() error { return e.err }
+
+// checkDepth refuses a snippet the controller is about to compile when it nests
+// deeper than nesting.MaxDepth: CUE's parser recurses once per level, and a
+// definition stored before admission checked its depth must not overflow the
+// controller's stack, which no recover catches. field names the snippet.
+func checkDepth(field, src string) error {
+	if err := nesting.CheckField(field, src); err != nil {
+		return &tooDeepError{err: err}
+	}
+	return nil
+}
+
 func CheckHealth(templateContext map[string]interface{}, healthPolicyTemplate string, parameter interface{}) (bool, error) {
 	if healthPolicyTemplate == "" {
 		return true, nil
+	}
+	if err := checkDepth("healthPolicy", healthPolicyTemplate); err != nil {
+		return false, err
 	}
 	runtimeContextBuff, err := formatRuntimeContext(templateContext, parameter)
 	if err != nil {
@@ -82,6 +104,11 @@ func checkHealthWith(runtimeContextBuff, healthPolicyTemplate string) (bool, err
 		return false, errors.WithMessage(val.Err(), "compile health template")
 	}
 
+	return isHealthOf(val)
+}
+
+// isHealthOf reads a compiled policy's isHealth.
+func isHealthOf(val cue.Value) (bool, error) {
 	healthy, err := val.LookupPath(value.FieldPath(IsHealthPolicy)).Bool()
 	if err != nil {
 		klog.Errorf("Health evaluation error: %v", err)
@@ -96,12 +123,23 @@ func GetStatus(templateContext map[string]interface{}, request *StatusRequest) (
 		templateContext["status"] = make(map[string]interface{})
 	}
 
+	// kstatus is read first, so customStatus and details can read its results.
+	verdicts, kstatusErr := kstatusChain(templateContext, request.chain(), request.Parameter)
+	if kstatusErr != nil {
+		klog.Warningf("failed to check kstatus: %v", kstatusErr)
+	}
+	if exposed := kstatusExposed(verdicts); exposed != nil {
+		if statusMap, ok := templateContext["status"].(map[string]interface{}); ok {
+			statusMap[KStatusField] = exposed
+		}
+	}
+
 	templateContext, statusMap, mapErr := getStatusMap(templateContext, detailsChain(request.chain()), request.Parameter)
 	if mapErr != nil {
 		klog.Warningf("failed to get status map: %v", mapErr)
 	}
 
-	healthy, healthErr := checkHealthChain(templateContext, request.chain(), request.Parameter)
+	healthy, healthErr := checkHealthChain(templateContext, request.chain(), request.Parameter, verdicts...)
 	if healthErr != nil {
 		klog.Warningf("failed to check health: %v", healthErr)
 	}
@@ -116,12 +154,21 @@ func GetStatus(templateContext map[string]interface{}, request *StatusRequest) (
 	if msgErr != nil {
 		klog.Warningf("failed to get status message: %v", msgErr)
 	}
+	if message == "" && !healthy && len(verdicts) > 0 {
+		message = kstatusMessage(request.chain(), verdicts)
+	}
+	// A snippet refused for its depth says so in the status, where the
+	// definition's author sees it, rather than only in the log.
+	var deep *tooDeepError
+	if message == "" && goerrors.As(goerrors.Join(healthErr, msgErr, mapErr), &deep) {
+		message = deep.Error()
+	}
 
 	return &StatusResult{
 		Healthy: healthy,
 		Message: message,
 		Details: statusMap,
-	}, goerrors.Join(mapErr, healthErr, msgErr)
+	}, goerrors.Join(kstatusErr, mapErr, healthErr, msgErr)
 }
 
 func getStatusMessage(templateContext map[string]interface{}, customStatusTemplate string, parameter interface{}) (string, error) {
@@ -159,6 +206,10 @@ func getStatusMap(templateContext map[string]interface{}, statusFields string, p
 
 	if statusFields == "" {
 		return templateContext, status, nil
+	}
+	// Refused before it is compiled (checkDepth).
+	if err := checkDepth("details", statusFields); err != nil {
+		return templateContext, nil, err
 	}
 
 	runtimeContextBuff, err := formatRuntimeContext(templateContext, parameter)

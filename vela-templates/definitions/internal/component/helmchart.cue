@@ -115,6 +115,11 @@ template: {
 			// The Secret MUST live in the Application namespace. Any other is
 			// rejected, the release namespace included (mirrors the valuesFrom
 			// policy).
+			//
+			// Leave auth.secretRef out to use a Helm registry added with
+			// `vela helm registry add`: a registry whose URL serves the chart and
+			// that allows the Application's namespace supplies its credentials.
+			// auth.secretRef, when set, always wins.
 			auth?: {
 				// Reference to a Kubernetes Secret containing credentials.
 				secretRef?: {
@@ -179,19 +184,26 @@ template: {
 
 		// Rendering options
 		options?: {
-			includeCRDs?:     bool | *true   // Install CRDs from the chart's crds/ directory
-			skipTests?:       bool | *true   // Skip test resources
+			includeCRDs?: bool | *true // Install CRDs from the chart's crds/ directory
+			// +ui:advanced
+			skipTests?: bool | *true // Skip test resources
+			// +ui:advanced
 			skipHooks?:       bool | *false  // Skip hook resources
 			createNamespace?: bool | *true   // Create namespace if it doesn't exist
 			timeout?:         string | *"5m" // Rendering and wait timeout (Helm SDK uses one value for both)
-			maxHistory?:      int | *10      // Revisions to keep (upgrade-only; ignored on first install)
-			atomic?:          bool | *false  // Rollback on failure
-			wait?:            bool | *false  // Wait for resources to become ready
-			force?:           bool | *false  // Force resource updates
-			recreatePods?:    bool | *false  // Recreate pods (upgrade-only; ignored on first install)
-			cleanupOnFail?:   bool | *false  // Cleanup on failure (upgrade-only; ignored on first install)
+			// +ui:advanced
+			maxHistory?: int | *10     // Revisions to keep (upgrade-only; ignored on first install)
+			atomic?:     bool | *false // Rollback on failure
+			wait?:       bool | *false // Wait for resources to become ready
+			// +ui:advanced
+			force?: bool | *false // Force resource updates
+			// +ui:advanced
+			recreatePods?: bool | *false // Recreate pods (upgrade-only; ignored on first install)
+			// +ui:advanced
+			cleanupOnFail?: bool | *false // Cleanup on failure (upgrade-only; ignored on first install)
 
 			// Cache configuration
+			// +ui:advanced
 			cache?: {
 				// Cache key prefix (defaults to "{context.appName}-{context.name}")
 				// Examples: "shared", "dev-cluster", "prod-env"
@@ -207,14 +219,60 @@ template: {
 				mutableTTL?:   string // TTL for mutable tags (latest, dev, main)
 			}
 
-			// Post-rendering - Future enhancement
-			// Planned: CUE-based post-rendering for resource transformation
-			// Would allow users to write CUE templates to modify rendered resources
-			// with full access to KubeVela context (appName, namespace, etc.)
-			// Requires CUE-in-CUE runtime execution capability
-			// postRender?: {
-			// 	template: string  // CUE template for transforming resources
-			// }
+			// Post-rendering transformations applied after Helm renders manifests
+			// but before KubeVela stamps its ownership labels. kustomize runs first,
+			// then cue, then KubeVela's labels, so neither can patch the labels away.
+			postRender?: {
+				// +usage=CUE template evaluated once per rendered resource, with that resource bound to context.resource. Its `patch` field is merged back into the resource with trait patch semantics. Producing no `patch` leaves the resource untouched.
+				cue?: {
+					template: string
+				}
+				// +usage=Kustomize patches applied to rendered manifests. All sub-fields are optional.
+				kustomize?: {
+					// +usage=JSON 6902 or strategic-merge patches (preferred). Each entry needs an inline patch string. target is optional, since a strategic-merge patch names its resource itself.
+					patches?: [...{
+						target?: {
+							kind?:      string
+							name?:      string
+							namespace?: string
+							// +ui:advanced
+							group?: string
+							// +ui:advanced
+							version?: string
+							// +ui:advanced
+							annotationSelector?: string
+							// +ui:advanced
+							labelSelector?: string
+						}
+						patch: string
+					}]
+					// +usage=Strategic-merge patches, each shaped like the resource to patch (deprecated in kustomize; prefer patches).
+					patchesStrategicMerge?: [...{...}]
+					// +usage=RFC 6902 JSON Patch operations (deprecated; prefer `patches`).
+					patchesJson6902?: [...{
+						target: {
+							kind?:      string
+							name?:      string
+							namespace?: string
+							group?:     string
+							version?:   string
+						}
+						patch: string
+					}]
+					// +usage=Image tag and/or digest replacements.
+					images?: [...{
+						name:     string
+						newName?: string
+						newTag?:  string
+						digest?:  string
+					}]
+					// +usage=Override replica counts by workload name.
+					replicas?: [...{
+						name:  string
+						count: int & >=0
+					}]
+				}
+			}
 		}
 	}
 

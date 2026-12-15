@@ -35,6 +35,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/webhook/admission"
 
 	"github.com/oam-dev/kubevela/apis/core.oam.dev/v1beta1"
+	velatypes "github.com/oam-dev/kubevela/apis/types"
 	"github.com/oam-dev/kubevela/pkg/cue/upgrade"
 	"github.com/oam-dev/kubevela/pkg/definition/nsrestrict"
 	"github.com/oam-dev/kubevela/pkg/logging"
@@ -118,15 +119,19 @@ func (h *ValidatingHandler) Handle(ctx context.Context, req admission.Request) a
 
 	// An update that leaves the spec as it is cannot be refused for a problem the stored
 	// definition already has, or a rule added since it was admitted would refuse every later
-	// label or annotation change. Every check below except the revision annotation reads only
-	// the spec, so with the spec unchanged a failure is the stored definition's and is returned
-	// as a warning instead.
+	// label or annotation change. The checks that read only the spec go through refuse, so with
+	// the spec unchanged their failure is the stored definition's and is returned as a warning
+	// instead. The crate identity and the revision annotation read the labels and annotations
+	// the update itself may change, so they always deny. The restrict-namespaces annotation
+	// denies unless the stored definition carries the same value.
 	var warnings []string
 	specUnchanged := false
+	restrictAnnotationUnchanged := false
 	if req.Operation == admissionv1.Update {
 		stored := &v1beta1.WorkflowStepDefinition{}
 		if err := h.Decoder.DecodeRaw(req.OldObject, stored); err == nil {
 			specUnchanged = apiequality.Semantic.DeepEqual(obj.Spec, stored.Spec)
+			restrictAnnotationUnchanged = obj.Annotations[oam.AnnotationRestrictNamespaces] == stored.Annotations[oam.AnnotationRestrictNamespaces]
 		}
 	}
 	refuse := func(msg string) (admission.Response, bool) {
@@ -153,7 +158,20 @@ func (h *ValidatingHandler) Handle(ctx context.Context, req admission.Request) a
 		// Compile the template that will actually be used at render time, i.e.
 		// post-upgrade, so legacy syntax the compat engine already knows how to
 		// fix doesn't get rejected here as though it were unfixable.
-		if err := webhookutils.ValidateWorkflowStepCuexTemplate(ctx, cueTemplate); err != nil {
+		// On a spec-unchanged update refuse only warns, and the in-process
+		// validation is skipped: it is what the budget guards against. The
+		// guard still runs for an unchanged spec, where the other definition
+		// handlers skip the template evaluation altogether: here a validation
+		// error on an unchanged spec is reported as a warning, and the guard
+		// is what keeps a stored template over the budget (stored before the
+		// guard existed, or with it off) from being evaluated unbounded. Re-applying the same
+		// template spawns nothing once it has passed (subproc remembers it).
+		if err := webhookutils.GuardWorkflowStepTemplate(ctx, cueTemplate); err != nil {
+			logger.WithStep("validate-cue").WithError(err).Error(err, "CUE template refused by the admission guard")
+			if resp, denied := refuse(err.Error()); denied {
+				return resp
+			}
+		} else if err := webhookutils.ValidateWorkflowStepCuexTemplate(ctx, cueTemplate); err != nil {
 			logger.WithStep("validate-cue").WithError(err).Error(err, "CUE template contains syntax errors or invalid constructs - template compilation failed")
 			if resp, denied := refuse(err.Error()); denied {
 				return resp
@@ -182,17 +200,27 @@ func (h *ValidatingHandler) Handle(ctx context.Context, req admission.Request) a
 	}
 
 	// Validate identity fields: crate and apiVersion are set together or not at all.
-	if resp, denied := webhookutils.DenyOnInvalidIdentity(logger, "WorkflowStepDefinition", obj.Spec.Crate, obj.Spec.APIVersion, req.UID); denied {
+	if resp, denied := webhookutils.DenyOnInvalidIdentity(logger, "WorkflowStepDefinition", obj, obj.Spec.Crate, obj.Spec.APIVersion, req.UID); denied {
+		return resp
+	}
+	if resp, denied := webhookutils.DenyOnInvalidReplaces(ctx, logger, h.Client, obj, velatypes.TypeWorkflowStep, req.UID); denied {
 		return resp
 	}
 
 	// Validate namespace restrictions. A malformed glob would otherwise deny
 	// silently at render time, far from where it was written.
-	if err := nsrestrict.ValidateObject(obj); err != nil {
+	if err := nsrestrict.ValidateSpec(obj); err != nil {
 		logger.WithStep("validate-namespace-restrictions").WithError(err).Error(err, "WorkflowStepDefinition namespace restriction is not a valid list of namespace names or globs")
 		if resp, denied := refuse(err.Error()); denied {
 			return resp
 		}
+	}
+	if err := nsrestrict.ValidateAnnotation(obj.Annotations); err != nil {
+		logger.WithStep("validate-namespace-restrictions").WithError(err).Error(err, "WorkflowStepDefinition namespace restriction annotation is not a valid list of namespace names or globs")
+		if !restrictAnnotationUnchanged {
+			return admission.Denied(fmt.Sprintf("%s (requestUID=%s)", err.Error(), req.UID))
+		}
+		warnings = append(warnings, err.Error()+" (the stored definition already has this problem; fix it before changing the annotation)")
 	}
 
 	// Validate version conflicts

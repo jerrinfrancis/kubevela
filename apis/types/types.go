@@ -74,11 +74,38 @@ const (
 	// identity, for definitions whose full name exceeds the 253-char object-name
 	// limit and therefore had to be truncated and hashed.
 	AnnoDefinitionCrateFullName = "definition.oam.dev/crate-full-name"
-	// AnnoDefinitionCrateVersion carries the concrete crate package version
-	// (the OCI/ECR tag) that was fetched and installed, on the crate's owned
-	// Application.
+	// LabelDefinitionReplacesPrefix starts the label, set to "true", a
+	// definition carries for each older definition name it replaces. The rest
+	// of the key is the name, or a digest of it when the name is not a valid
+	// label name (a crate reference, or longer than 63 characters).
+	LabelDefinitionReplacesPrefix = "replaces.definition.oam.dev/"
+	// AnnoDefinitionReplaces holds the older definition names a definition
+	// replaces, exactly as Applications write them, sorted and comma-separated.
+	AnnoDefinitionReplaces = "definition.oam.dev/replaces"
+	// AnnoCrateVersion records, on the crate's owned Application, the crate
+	// package version (the published tag) that was fetched and installed.
+	AnnoCrateVersion = "crates.oam.dev/version"
+	// AnnoCrateLines records, on the crate's owned Application, every line and
+	// whether it installed, as a JSON object such as {"v1":false,"v2":true}.
+	AnnoCrateLines = "crates.oam.dev/lines"
+	// AnnoCrateLineSources records, on the crate's owned Application, the
+	// definition module each installed line names as its source and the
+	// registry revision it was read at, as a JSON object such as
+	// {"v2":{"name":"kit-defs","version":"2.3.0","revision":"2.3.0@sha256:..."}}.
+	// It is absent when no installed line names a module.
+	AnnoCrateLineSources = "crates.oam.dev/line-sources"
+	// AnnoCrateOrigin records, on the crate's owned Application, where the
+	// crate itself was read: its registry, exact version, the range that
+	// version was resolved from, and the registry revision, as a JSON object
+	// such as {"name":"s3","version":"1.2.3","registry":"catalog","range":"~1.2.0","revision":"1.2.3@sha256:..."}.
+	// Its version is AnnoCrateVersion's; a crate read from files has no origin.
+	AnnoCrateOrigin = "crates.oam.dev/origin"
+	// AnnoDefinitionCrateVersion is the 1.12.0-alpha.3 spelling of
+	// AnnoCrateVersion, still read on Applications that release wrote.
+	// Deprecated: removed in v1.13.
 	AnnoDefinitionCrateVersion = "definition.oam.dev/crate-version"
-	// LabelDefinitionDeprecated is the label which describe whether the capability is deprecated
+	// LabelDefinitionDeprecated is the older spelling of the deprecated mark; read a
+	// definition's marks with oam.LifecycleOf, which takes both.
 	LabelDefinitionDeprecated = "custom.definition.oam.dev/deprecated"
 	// LabelDefinitionHidden is the label which describe whether the capability is hidden by UI
 	LabelDefinitionHidden = "custom.definition.oam.dev/ui-hidden"
@@ -128,6 +155,10 @@ const (
 	// outputs it records, for that Config on sight, and both remove the mark. Writing it
 	// takes write access to the Secret, which is what makes it a proof.
 	AnnotationConfigAdoptBy = "config.oam.dev/adopt-by"
+	// AnnotationConfigOutputOf names the Config, as <namespace>/<name>, that a cluster-scoped
+	// output belongs to. A namespaced owner reference on a cluster-scoped object is one the
+	// garbage collector cannot resolve, so the mark stands in for it.
+	AnnotationConfigOutputOf = "config.oam.dev/output-of"
 	// AnnotationConfigNacosEndpoint set to "true" lets a sensitive config serve as the
 	// Nacos endpoint a ConfigTemplate's nacos block names; without it the Config
 	// controller refuses a sensitive endpoint config. Its owner sets it: on a Config CR,
@@ -144,6 +175,10 @@ const (
 	AnnotationConfigMigrate = "config.oam.dev/migrate"
 	// AnnotationConfigDistributionSpec is the annotation key of the application that distributes the configs
 	AnnotationConfigDistributionSpec = "config.oam.dev/distribution-spec"
+	// AnnotationConfigDistributedVersions records, on a distribution Application, the version of each
+	// Config it last copied (pkg/config.DistributionVersion), keyed <namespace>/<name>. The Config
+	// controller publishes the distribution again when a Config's version moves past it.
+	AnnotationConfigDistributedVersions = "config.oam.dev/distributed-versions"
 	// AnnotationConfigLastSyncAt is the annotation recording when a source cache entry was last refreshed (RFC3339).
 	AnnotationConfigLastSyncAt = "config.oam.dev/last-sync-at"
 	// AnnotationConfigLastAccessed is the annotation recording when a stale source cache entry was last served (RFC3339).

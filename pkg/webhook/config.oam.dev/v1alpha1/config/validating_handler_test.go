@@ -324,13 +324,15 @@ func TestHandle_PropertiesNotMatchingSchemaAreDenied(t *testing.T) {
 	assert.Contains(t, string(resp.Result.Message), "properties do not match template schema")
 }
 
-func TestHandle_PropertiesFromMissingSecretIsDenied(t *testing.T) {
+// A Secret that does not exist yet is the controller's to report, in the Config's status.
+func TestHandle_PropertiesFromMissingSecretIsLeftToTheController(t *testing.T) {
 	ct := &configv1alpha1.ConfigTemplate{
 		ObjectMeta: metav1.ObjectMeta{Name: "ct-avail", Namespace: "default"},
 		Spec:       configv1alpha1.ConfigTemplateSpec{Template: templateWithRequiredUsername},
 		Status:     configv1alpha1.ConfigTemplateStatus{Phase: configv1alpha1.ConfigTemplatePhaseAvailable},
 	}
-	h := newHandler(ct)
+	var reviews []authorizationv1.ResourceAttributes
+	h := newInterceptedHandler(reviewing(true, &reviews), ct)
 	cfg := &configv1alpha1.Config{
 		ObjectMeta: metav1.ObjectMeta{Name: "cfg", Namespace: "default"},
 		Spec: configv1alpha1.ConfigSpec{
@@ -338,10 +340,9 @@ func TestHandle_PropertiesFromMissingSecretIsDenied(t *testing.T) {
 			PropertiesFrom: &configv1alpha1.PropertiesReference{SecretRef: configv1alpha1.SecretKeySelector{Name: "missing-secret"}},
 		},
 	}
-	req := newRequest(t, admissionv1.Create, metav1.GroupVersionResource(configGVR), cfg)
+	req := createdBy(newRequest(t, admissionv1.Create, metav1.GroupVersionResource(configGVR), cfg), "alice")
 	resp := h.Handle(context.TODO(), req)
-	assert.False(t, resp.Allowed)
-	assert.Contains(t, string(resp.Result.Message), "failed to load spec.propertiesFrom secret")
+	assert.True(t, resp.Allowed)
 }
 
 func TestHandle_SensitiveTemplateWithInlinePropertiesIsDenied(t *testing.T) {
@@ -375,7 +376,8 @@ func TestHandle_SensitiveTemplateWithPropertiesFromIsAllowed(t *testing.T) {
 		ObjectMeta: metav1.ObjectMeta{Name: "leaky-properties", Namespace: "default"},
 		Data:       map[string][]byte{"properties": []byte(`{"username":"PLACEHOLDER-TOKEN"}`)},
 	}
-	h := newHandler(ct, secret)
+	var reviews []authorizationv1.ResourceAttributes
+	h := newInterceptedHandler(reviewing(true, &reviews), ct, secret)
 	cfg := &configv1alpha1.Config{
 		ObjectMeta: metav1.ObjectMeta{Name: "leaky", Namespace: "default"},
 		Spec: configv1alpha1.ConfigSpec{
@@ -383,7 +385,7 @@ func TestHandle_SensitiveTemplateWithPropertiesFromIsAllowed(t *testing.T) {
 			PropertiesFrom: &configv1alpha1.PropertiesReference{SecretRef: configv1alpha1.SecretKeySelector{Name: "leaky-properties"}},
 		},
 	}
-	req := newRequest(t, admissionv1.Create, metav1.GroupVersionResource(configGVR), cfg)
+	req := createdBy(newRequest(t, admissionv1.Create, metav1.GroupVersionResource(configGVR), cfg), "alice")
 	resp := h.Handle(context.TODO(), req)
 	assert.True(t, resp.Allowed)
 }
@@ -608,50 +610,15 @@ template: {
 }
 
 func TestResolveProperties_PropertiesInvalidJSON(t *testing.T) {
-	h := newHandler()
 	cfg := &configv1alpha1.Config{
 		ObjectMeta: metav1.ObjectMeta{Name: "cfg", Namespace: "default"},
 		Spec: configv1alpha1.ConfigSpec{
 			Properties: &runtime.RawExtension{Raw: []byte("5")},
 		},
 	}
-	_, err := h.resolveProperties(context.TODO(), cfg)
+	_, err := resolveProperties(cfg)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "failed to decode spec.properties")
-}
-
-func TestResolveProperties_SecretMissingKey(t *testing.T) {
-	secret := &corev1.Secret{
-		ObjectMeta: metav1.ObjectMeta{Name: "creds", Namespace: "default"},
-		Data:       map[string][]byte{"other-key": []byte("x")},
-	}
-	h := newHandler(secret)
-	cfg := &configv1alpha1.Config{
-		ObjectMeta: metav1.ObjectMeta{Name: "cfg", Namespace: "default"},
-		Spec: configv1alpha1.ConfigSpec{
-			PropertiesFrom: &configv1alpha1.PropertiesReference{SecretRef: configv1alpha1.SecretKeySelector{Name: "creds"}},
-		},
-	}
-	_, err := h.resolveProperties(context.TODO(), cfg)
-	require.Error(t, err)
-	assert.Contains(t, err.Error(), "has no key")
-}
-
-func TestResolveProperties_SecretInvalidJSON(t *testing.T) {
-	secret := &corev1.Secret{
-		ObjectMeta: metav1.ObjectMeta{Name: "creds", Namespace: "default"},
-		Data:       map[string][]byte{"properties": []byte("not-json")},
-	}
-	h := newHandler(secret)
-	cfg := &configv1alpha1.Config{
-		ObjectMeta: metav1.ObjectMeta{Name: "cfg", Namespace: "default"},
-		Spec: configv1alpha1.ConfigSpec{
-			PropertiesFrom: &configv1alpha1.PropertiesReference{SecretRef: configv1alpha1.SecretKeySelector{Name: "creds"}},
-		},
-	}
-	_, err := h.resolveProperties(context.TODO(), cfg)
-	require.Error(t, err)
-	assert.Contains(t, err.Error(), "failed to decode properties from secret key")
 }
 
 // reviewing returns interceptor funcs that answer every SubjectAccessReview with allowed and

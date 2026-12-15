@@ -168,6 +168,16 @@ type TraitDefinitionSpec struct {
 	// +optional
 	AppliesToWorkloads []string `json:"appliesToWorkloads,omitempty"`
 
+	// AppliesToComponents lists the ComponentDefinitions this trait may be
+	// attached to. A component counts when its type as written, the definition
+	// that type resolves to (such as one that replaces it), or a definition it
+	// extends is listed. Entries are definition names or crate references,
+	// without an "@vN" revision; kit/v1/bucket and kit-v1-bucket name the same
+	// definition. Traits that omit this field apply to any component. When both
+	// this and appliesToWorkloads are set, a component has to satisfy both.
+	// +optional
+	AppliesToComponents []string `json:"appliesToComponents,omitempty"`
+
 	// ConflictsWith specifies the list of traits(CRD name, Definition name, CRD group)
 	// which could not apply to the same workloads with this trait.
 	// Traits that omit this field can work with any other traits.
@@ -265,7 +275,10 @@ type TraitDefinitionStatus struct {
 // +kubebuilder:subresource:status
 // +kubebuilder:storageversion
 // +kubebuilder:printcolumn:name="APPLIES-TO",type=string,JSONPath=".spec.appliesToWorkloads"
+// +kubebuilder:printcolumn:name="CRATE",type=string,JSONPath=".spec.crate"
+// +kubebuilder:printcolumn:name="LINE",type=string,JSONPath=".spec.apiVersion"
 // +kubebuilder:printcolumn:name="DESCRIPTION",type=string,JSONPath=".metadata.annotations.definition\\.oam\\.dev/description"
+// +kubebuilder:printcolumn:name="AGE",type=date,JSONPath=".metadata.creationTimestamp"
 // +genclient
 // +k8s:deepcopy-gen:interfaces=k8s.io/apimachinery/pkg/runtime.Object
 type TraitDefinition struct {
@@ -289,6 +302,10 @@ func (td *TraitDefinition) GetCondition(conditionType condition.ConditionType) c
 // GetCrate returns the crate this definition was published in, or "" for a
 // legacy, non-crate definition.
 func (td *TraitDefinition) GetCrate() string { return td.Spec.Crate }
+
+// GetCrateAPIVersion returns the API line this definition belongs to, or ""
+// for a legacy, non-crate definition.
+func (td *TraitDefinition) GetCrateAPIVersion() string { return td.Spec.APIVersion }
 
 // +kubebuilder:object:root=true
 // +k8s:deepcopy-gen:interfaces=k8s.io/apimachinery/pkg/runtime.Object

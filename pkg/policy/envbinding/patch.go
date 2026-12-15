@@ -18,6 +18,7 @@ package envbinding
 
 import (
 	"encoding/json"
+	"fmt"
 	"regexp"
 	"strings"
 
@@ -28,6 +29,7 @@ import (
 	"github.com/oam-dev/kubevela/apis/core.oam.dev/common"
 	"github.com/oam-dev/kubevela/apis/core.oam.dev/v1alpha1"
 	"github.com/oam-dev/kubevela/apis/core.oam.dev/v1beta1"
+	"github.com/oam-dev/kubevela/pkg/crate/naming"
 	"github.com/oam-dev/kubevela/pkg/oam/util"
 	"github.com/oam-dev/kubevela/pkg/policy/utils"
 	errors2 "github.com/oam-dev/kubevela/pkg/utils/errors"
@@ -73,20 +75,22 @@ func MergeComponent(base *common.ApplicationComponent, patch *v1alpha1.EnvCompon
 		newComponent.ExternalRevision = patch.ExternalRevision
 	}
 
-	// prepare traits
+	// prepare traits, keyed by the definition each type names
 	traitMaps := map[string]*common.ApplicationTrait{}
 	var traitOrders []string
 	for _, trait := range base.Traits {
-		traitMaps[trait.Type] = trait.DeepCopy()
-		traitOrders = append(traitOrders, trait.Type)
+		key := naming.DefinitionNameOf(trait.Type)
+		traitMaps[key] = trait.DeepCopy()
+		traitOrders = append(traitOrders, key)
 	}
 
 	// patch traits
 	var errs errors2.ErrorList
 	for _, trait := range patch.Traits {
-		if baseTrait, exists := traitMaps[trait.Type]; exists {
+		key := naming.DefinitionNameOf(trait.Type)
+		if baseTrait, exists := traitMaps[key]; exists {
 			if trait.Disable {
-				delete(traitMaps, trait.Type)
+				delete(traitMaps, key)
 				continue
 			}
 			baseTrait.Properties, err = MergeRawExtension(baseTrait.Properties, trait.Properties)
@@ -97,8 +101,8 @@ func MergeComponent(base *common.ApplicationComponent, patch *v1alpha1.EnvCompon
 			if trait.Disable {
 				continue
 			}
-			traitMaps[trait.Type] = trait.ToApplicationTrait()
-			traitOrders = append(traitOrders, trait.Type)
+			traitMaps[key] = trait.ToApplicationTrait()
+			traitOrders = append(traitOrders, key)
 		}
 	}
 	if errs.HasError() {
@@ -113,6 +117,12 @@ func MergeComponent(base *common.ApplicationComponent, patch *v1alpha1.EnvCompon
 		}
 	}
 	return newComponent, nil
+}
+
+// sameType reports whether two type references name the same definition: a
+// crate reference and the stored name of its definition do.
+func sameType(a, b string) bool {
+	return naming.DefinitionNameOf(a) == naming.DefinitionNameOf(b)
 }
 
 // PatchApplication patch base application with patch and selector
@@ -131,14 +141,63 @@ func PatchApplication(base *v1beta1.Application, patch *v1alpha1.EnvPatch, selec
 	return newApp, err
 }
 
-// PatchComponents patch base components with patch and selector
+// MaxTraitsPerComponent bounds the traits of one component, as admission's cap on the traits
+// written on a component (pkg/webhook/core.oam.dev/v1beta1/application) does: the render does
+// work per trait, and quadratically in their count. PatchComponents applies it to the traits an
+// override or env-binding policy patch adds, which that cap does not see.
+const MaxTraitsPerComponent = 1000
+
+// TraitCountError is PatchComponents' refusal of a patch that carries more than
+// MaxTraitsPerComponent traits, or that takes a component past it.
+type TraitCountError struct {
+	// Component is the name of the component patched, or of the patch.
+	Component string
+	// Count is the patch's traits (InPatch), or the patched component's.
+	Count int
+	// InPatch is set when the patch itself carries too many.
+	InPatch bool
+}
+
+func (e *TraitCountError) Error() string {
+	if e.InPatch {
+		return fmt.Sprintf("the patch of component %q carries %d traits, more than the %d a component may have", e.Component, e.Count, MaxTraitsPerComponent)
+	}
+	return fmt.Sprintf("component %q would have %d traits once patched, more than the %d a component may have", e.Component, e.Count, MaxTraitsPerComponent)
+}
+
+// checkPatchedTraits refuses comp, patched, when it has more than MaxTraitsPerComponent traits and
+// more than its unpatched component had (stored has its count): a component stored over the cap,
+// before admission capped it, may still be patched as long as the patch adds no trait.
+func checkPatchedTraits(comp *common.ApplicationComponent, stored map[string]int) error {
+	if comp == nil {
+		return nil
+	}
+	if n := len(comp.Traits); n > MaxTraitsPerComponent && n > stored[comp.Name] {
+		return &TraitCountError{Component: comp.Name, Count: n}
+	}
+	return nil
+}
+
+// PatchComponents patch base components with patch and selector. A patch carrying more than
+// MaxTraitsPerComponent traits, or one that takes a component past it, is refused with a
+// *TraitCountError before the component is rendered (see checkPatchedTraits for the allowance a
+// stored component has).
 func PatchComponents(baseComponents []common.ApplicationComponent, patchComponents []v1alpha1.EnvComponentPatch, selector []string) ([]common.ApplicationComponent, error) {
+	// A patch over the cap is refused before anything is merged, so the patched set it would make
+	// is never built.
+	for i := range patchComponents {
+		if n := len(patchComponents[i].Traits); n > MaxTraitsPerComponent {
+			return nil, &TraitCountError{Component: patchComponents[i].Name, Count: n, InPatch: true}
+		}
+	}
 	// init components
 	compMaps := map[string]*common.ApplicationComponent{}
+	stored := map[string]int{}
 	var compOrders []string
 	for _, comp := range baseComponents {
 		compMaps[comp.Name] = comp.DeepCopy()
 		compOrders = append(compOrders, comp.Name)
+		stored[comp.Name] = max(stored[comp.Name], len(comp.Traits))
 	}
 
 	// patch components
@@ -150,10 +209,13 @@ func PatchComponents(baseComponents []common.ApplicationComponent, patchComponen
 			// 1. if no type name specified in the patch, it will merge all components
 			// 2. if type name specified, it will merge components with the specified type
 			for compName, baseComp := range compMaps {
-				if comp.Type == "" || comp.Type == baseComp.Type {
+				if comp.Type == "" || sameType(comp.Type, baseComp.Type) {
 					compMaps[compName], err = MergeComponent(baseComp, comp.DeepCopy())
 					if err != nil {
 						errs = append(errs, errors.Wrapf(err, "failed to merge component %s", compName))
+					}
+					if err := checkPatchedTraits(compMaps[compName], stored); err != nil {
+						return nil, err
 					}
 				}
 			}
@@ -168,13 +230,16 @@ func PatchComponents(baseComponents []common.ApplicationComponent, patchComponen
 				for compName, baseComp := range compMaps {
 					if re.MatchString(compName) {
 						addComponent = false
-						if baseComp.Type != comp.Type && comp.Type != "" {
+						if comp.Type != "" && !sameType(baseComp.Type, comp.Type) {
 							compMaps[compName] = comp.ToApplicationComponent()
 						} else {
 							compMaps[compName], err = MergeComponent(baseComp, comp.DeepCopy())
 							if err != nil {
 								errs = append(errs, errors.Wrapf(err, "failed to merge component %s", comp.Name))
 							}
+						}
+						if err := checkPatchedTraits(compMaps[compName], stored); err != nil {
+							return nil, err
 						}
 					}
 				}

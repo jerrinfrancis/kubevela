@@ -32,6 +32,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/webhook/admission"
 
 	"github.com/oam-dev/kubevela/apis/core.oam.dev/v1beta1"
+	velatypes "github.com/oam-dev/kubevela/apis/types"
 	"github.com/oam-dev/kubevela/pkg/definition/cachekey"
 	"github.com/oam-dev/kubevela/pkg/definition/nsrestrict"
 	"github.com/oam-dev/kubevela/pkg/logging"
@@ -102,6 +103,15 @@ func (h *ValidatingHandler) Handle(ctx context.Context, req admission.Request) a
 		return admission.Denied(fmt.Sprintf("%s (requestUID=%s)", err.Error(), req.UID))
 	}
 
+	// The crate identity lives in labels and annotations as well as the spec, so
+	// a metadata-only update can break it too.
+	if resp, denied := webhookutils.DenyOnInvalidIdentity(logger, "SourceDefinition", obj, obj.Spec.Crate, obj.Spec.APIVersion, req.UID); denied {
+		return resp
+	}
+	if resp, denied := webhookutils.DenyOnInvalidReplaces(ctx, logger, h.Client, obj, velatypes.TypeSource, req.UID); denied {
+		return resp
+	}
+
 	if req.Operation == admissionv1.Update && len(req.OldObject.Raw) > 0 {
 		old := &v1beta1.SourceDefinition{}
 		if err := h.Decoder.DecodeRaw(req.OldObject, old); err == nil &&
@@ -123,6 +133,10 @@ func (h *ValidatingHandler) Handle(ctx context.Context, req admission.Request) a
 	// admission has no parameters to hand them. Compiled against SourceCompiler,
 	// so a template importing a package a source may not use is refused here
 	// rather than at its first resolve.
+	if err := webhookutils.GuardSourceTemplate(ctx, cueTemplate); err != nil {
+		logger.WithStep("validate-cue").WithError(err).Error(err, "CUE template refused by the admission guard")
+		return admission.Denied(fmt.Sprintf("%s (requestUID=%s)", err.Error(), req.UID))
+	}
 	if err := webhookutils.ValidateSourceTemplate(ctx, cueTemplate); err != nil {
 		logger.WithStep("validate-cue").WithError(err).Error(err, "CUE template contains syntax errors or invalid constructs - template compilation failed")
 		return admission.Denied(fmt.Sprintf("%s (requestUID=%s)", err.Error(), req.UID))

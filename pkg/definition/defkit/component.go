@@ -212,8 +212,15 @@ func (c *ComponentDefinition) Labels(labels map[string]string) *ComponentDefinit
 	return c
 }
 
-// GetLabels returns the component's metadata labels.
-func (c *ComponentDefinition) GetLabels() map[string]string { return c.labels }
+// GetLabels returns the component's metadata labels, lifecycle marks included.
+func (c *ComponentDefinition) GetLabels() map[string]string { return c.withLifecycleLabels(c.labels) }
+
+// Deprecated marks the component deprecated: a new use is refused unless the
+// Application opts in.
+func (c *ComponentDefinition) Deprecated() *ComponentDefinition {
+	c.markDeprecated()
+	return c
+}
 
 // ChildResourceKind adds a child resource kind entry to the component definition.
 // Multiple calls accumulate entries.
@@ -302,13 +309,27 @@ func (c *ComponentDefinition) NotRunOn(conditions ...placement.Condition) *Compo
 func (c *ComponentDefinition) ToCue() string {
 	// If raw CUE is set, use it with the name from NewComponent() taking precedence
 	if c.HasRawCUE() {
-		return c.GetRawCUEWithName()
+		return c.mustRawCUEWithSettings(c.rawCUESettings())
 	}
 	gen := NewCUEGenerator()
 	if len(c.GetImports()) > 0 {
 		gen.WithImports(c.GetImports()...)
 	}
 	return gen.GenerateFullDefinition(c)
+}
+
+// rawCUESettings lists the builder settings a raw-CUE component must carry.
+func (c *ComponentDefinition) rawCUESettings() []rawCUEAttribute {
+	return append(c.rawCUEAttributes(), c.inheritanceAttributes()...)
+}
+
+// checkRawCUE reports builder settings that conflict with the raw CUE.
+func (c *ComponentDefinition) checkRawCUE() error {
+	if !c.HasRawCUE() {
+		return nil
+	}
+	_, err := c.rawCUEWithSettings(c.rawCUESettings())
+	return err
 }
 
 // ToCueWithImports generates the CUE definition with the specified imports.

@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"strings"
 	"time"
 
 	"cuelang.org/go/cue"
@@ -31,6 +32,7 @@ import (
 	"github.com/pkg/errors"
 	"github.com/spf13/cobra"
 	"golang.org/x/term"
+	corev1 "k8s.io/api/core/v1"
 	pkgtypes "k8s.io/apimachinery/pkg/types"
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -42,6 +44,7 @@ import (
 	"github.com/kubevela/workflow/pkg/utils"
 
 	commontypes "github.com/oam-dev/kubevela/apis/core.oam.dev/common"
+	"github.com/oam-dev/kubevela/apis/core.oam.dev/condition"
 	"github.com/oam-dev/kubevela/apis/core.oam.dev/v1alpha1"
 	"github.com/oam-dev/kubevela/apis/core.oam.dev/v1beta1"
 	"github.com/oam-dev/kubevela/apis/types"
@@ -214,11 +217,14 @@ func printAppStatus(_ context.Context, c client.Client, ioStreams cmdutil.IOStre
 
 	cmd.Printf("About:\n\n")
 	table := newUITable()
-	table.AddRow("  Name:", appName)
-	table.AddRow("  Namespace:", namespace)
+	table.AddRow("  Name:", cmdutil.SanitizeTerminalLine(appName))
+	table.AddRow("  Namespace:", cmdutil.SanitizeTerminalLine(namespace))
 	table.AddRow("  Created at:", app.CreationTimestamp.String())
 	table.AddRow("  Healthy:", healthStatusEmoji)
-	table.AddRow("  Details:", getAppPhaseColor(app.Status.Phase).Sprint(app.Status.Phase))
+	table.AddRow("  Details:", getAppPhaseColor(app.Status.Phase).Sprint(cmdutil.SanitizeTerminalLine(string(app.Status.Phase))))
+	if ready := readyConditionText(app); ready != "" {
+		table.AddRow("  Ready:", cmdutil.SanitizeTerminalLine(ready))
+	}
 	cmd.Printf("%s\n\n", table.String())
 	if err := printWorkflowStatus(c, ioStreams, appName, namespace, detail); err != nil {
 		return err
@@ -243,7 +249,11 @@ func formatEndpoints(endpoints []types2.ServiceEndpoint) [][]string {
 		if endpoint.Component == "" {
 			endpoint.Component = "-"
 		}
-		result = append(result, []string{endpoint.Cluster, endpoint.Component, fmt.Sprintf("%s/%s/%s", endpoint.Ref.Kind, endpoint.Ref.Namespace, endpoint.Ref.Name), endpoint.String(), fmt.Sprintf("%v", endpoint.Endpoint.Inner)})
+		row := []string{endpoint.Cluster, endpoint.Component, fmt.Sprintf("%s/%s/%s", endpoint.Ref.Kind, endpoint.Ref.Namespace, endpoint.Ref.Name), endpoint.String(), fmt.Sprintf("%v", endpoint.Endpoint.Inner)}
+		for i := range row {
+			row[i] = cmdutil.SanitizeTerminalLine(row[i])
+		}
+		result = append(result, row)
 	}
 	return result
 }
@@ -276,6 +286,33 @@ func loadRemoteApplication(c client.Client, ns string, name string) (*v1beta1.Ap
 		Name:      name,
 	}, app)
 	return app, err
+}
+
+// redirectedTypes are the types app names that are redirected to the
+// definition replacing them, by kind and type, as its Redirected condition
+// lists them: where each is redirected, and whether the redirect is not
+// permitted.
+func redirectedTypes(app *v1beta1.Application) map[string]string {
+	cond := app.Status.GetCondition("Redirected")
+	if cond.Status != corev1.ConditionTrue {
+		return nil
+	}
+	out := map[string]string{}
+	for _, r := range pkgappfile.ParseRedirects(cond.Message) {
+		out[r.Kind+"/"+r.Type] = r.ReplacedBy
+		if r.Denied {
+			out[r.Kind+"/"+r.Type] += ", not permitted"
+		}
+	}
+	return out
+}
+
+// withRedirect is typ, with where it is redirected when it is.
+func withRedirect(redirects map[string]string, kind, typ string) string {
+	if to, ok := redirects[kind+"/"+typ]; ok {
+		return fmt.Sprintf("%s (redirected to %s)", typ, to)
+	}
+	return typ
 }
 
 func getComponentType(app *v1beta1.Application, name string) string {
@@ -323,7 +360,7 @@ func printWorkflowStatus(c client.Client, ioStreams cmdutil.IOStreams, appName s
 	workflowStatus := remoteApp.Status.Workflow
 	if workflowStatus != nil {
 		ioStreams.Info("Workflow:\n")
-		ioStreams.Infof("  mode: %s\n", workflowStatus.Mode)
+		ioStreams.Infof("  mode: %s\n", cmdutil.SanitizeTerminalLine(workflowStatus.Mode))
 		ioStreams.Infof("  finished: %t\n", workflowStatus.Finished)
 		ioStreams.Infof("  Suspend: %t\n", workflowStatus.Suspend)
 		ioStreams.Infof("  Terminated: %t\n", workflowStatus.Terminated)
@@ -339,13 +376,20 @@ func printWorkflowStatus(c client.Client, ioStreams cmdutil.IOStreams, appName s
 	return nil
 }
 
+// indentContinuations indents every line of a multi-line message after the
+// first by pad, so a line of the message cannot pass for a field of the
+// status printed around it.
+func indentContinuations(msg, pad string) string {
+	return strings.ReplaceAll(msg, "\n", "\n"+pad)
+}
+
 func printWorkflowStepStatus(indent string, step workflowv1alpha1.StepStatus, ioStreams cmdutil.IOStreams, detail bool, outputs map[string]wfTypesv1alpha1.StepOutputs, v cue.Value) {
-	ioStreams.Infof("%s- id: %s\n", indent[0:len(indent)-2], step.ID)
-	ioStreams.Infof("%sname: %s\n", indent, step.Name)
-	ioStreams.Infof("%stype: %s\n", indent, step.Type)
-	ioStreams.Infof("%sphase: %s \n", indent, getWfStepColor(step.Phase).Sprint(step.Phase))
+	ioStreams.Infof("%s- id: %s\n", indent[0:len(indent)-2], cmdutil.SanitizeTerminalLine(step.ID))
+	ioStreams.Infof("%sname: %s\n", indent, cmdutil.SanitizeTerminalLine(step.Name))
+	ioStreams.Infof("%stype: %s\n", indent, cmdutil.SanitizeTerminalLine(step.Type))
+	ioStreams.Infof("%sphase: %s \n", indent, getWfStepColor(step.Phase).Sprint(cmdutil.SanitizeTerminalLine(string(step.Phase))))
 	if len(step.Message) > 0 {
-		ioStreams.Infof("    message: %s\n", step.Message)
+		ioStreams.Infof("    message: %s\n", indentContinuations(cmdutil.SanitizeTerminal(step.Message), "        "))
 	}
 	if detail {
 		if len(outputs[step.Name]) > 0 {
@@ -360,8 +404,8 @@ func printWorkflowStepStatus(indent string, step workflowv1alpha1.StepStatus, io
 					continue
 				}
 				indent += "  "
-				ioStreams.Infof("%s- name: %s\n", indent[0:len(indent)-2], output.Name)
-				ioStreams.Infof("%svalue: %s", indent, s)
+				ioStreams.Infof("%s- name: %s\n", indent[0:len(indent)-2], cmdutil.SanitizeTerminalLine(output.Name))
+				ioStreams.Infof("%svalue: %s", indent, cmdutil.SanitizeTerminal(s))
 			}
 		}
 	}
@@ -381,11 +425,13 @@ func loopCheckStatus(c client.Client, ioStreams cmdutil.IOStreams, appName strin
 		if err := c.Get(context.Background(), client.ObjectKey{
 			Name:      remoteApp.Status.LatestRevision.Name,
 			Namespace: namespace,
-		}, appRev); err == nil {
+		}, appRev); err == nil && appRev.Spec.DecodeError() == nil {
+			// An undecodable revision has no components; the live spec is used instead.
 			specApp = appRev.Spec.Application.DeepCopy()
 		}
 	}
 
+	redirects := redirectedTypes(remoteApp)
 	if len(remoteApp.Status.Services) > 0 {
 		ioStreams.Infof("Services:\n\n")
 	}
@@ -393,17 +439,17 @@ func loopCheckStatus(c client.Client, ioStreams cmdutil.IOStreams, appName strin
 		compName := comp.Name
 		envStat := ""
 		if comp.Env != "" {
-			envStat = "Env: " + comp.Env
+			envStat = "Env: " + cmdutil.SanitizeTerminalLine(comp.Env)
 		}
 		if comp.Cluster == "" {
 			comp.Cluster = "local"
 		}
-		ioStreams.Infof("%s", fmt.Sprintf("  - Name: %s  %s\n", compName, envStat))
-		ioStreams.Infof("%s", fmt.Sprintf("    Cluster: %s\n", comp.Cluster))
+		ioStreams.Infof("%s", fmt.Sprintf("  - Name: %s  %s\n", cmdutil.SanitizeTerminalLine(compName), envStat))
+		ioStreams.Infof("%s", fmt.Sprintf("    Cluster: %s\n", cmdutil.SanitizeTerminalLine(comp.Cluster)))
 		if comp.Namespace != "" {
-			ioStreams.Infof("%s", fmt.Sprintf("    Namespace: %s\n", comp.Namespace))
+			ioStreams.Infof("%s", fmt.Sprintf("    Namespace: %s\n", cmdutil.SanitizeTerminalLine(comp.Namespace)))
 		}
-		ioStreams.Infof("    Type: %s\n", getComponentType(specApp, compName))
+		ioStreams.Infof("    Type: %s\n", cmdutil.SanitizeTerminalLine(withRedirect(redirects, "ComponentDefinition", getComponentType(specApp, compName))))
 
 		var healthEmoji = emojiSucceed
 		if !comp.Healthy {
@@ -411,12 +457,12 @@ func loopCheckStatus(c client.Client, ioStreams cmdutil.IOStreams, appName strin
 		}
 		ioStreams.Infof("    Health: %s\n", healthEmoji)
 		if comp.Message != "" {
-			ioStreams.Infof("      Message: %s\n", comp.Message)
+			ioStreams.Infof("      Message: %s\n", indentContinuations(cmdutil.SanitizeTerminal(comp.Message), "        "))
 		}
 		if len(comp.Details) > 0 {
 			ioStreams.Infof("      Status Details: \n")
 			for k, v := range comp.Details {
-				ioStreams.Infof("        %s: %s\n", k, v)
+				ioStreams.Infof("        %s: %s\n", cmdutil.SanitizeTerminalLine(k), cmdutil.SanitizeTerminal(v))
 			}
 		}
 
@@ -427,19 +473,19 @@ func loopCheckStatus(c client.Client, ioStreams cmdutil.IOStreams, appName strin
 			ioStreams.Infof("    No trait applied\n")
 		}
 		for _, tr := range comp.Traits {
-			ioStreams.Infof("      %s: %s\n", "Type", tr.Type)
+			ioStreams.Infof("      %s: %s\n", "Type", cmdutil.SanitizeTerminalLine(withRedirect(redirects, "TraitDefinition", tr.Type)))
 			var trHealthEmoji = emojiSucceed
 			if !tr.Healthy {
 				trHealthEmoji = emojiFail
 			}
 			ioStreams.Infof("      %s: %s\n", "Health", trHealthEmoji)
 			if tr.Message != "" {
-				ioStreams.Infof("        %s: %s\n", "Message", tr.Message)
+				ioStreams.Infof("        %s: %s\n", "Message", cmdutil.SanitizeTerminal(tr.Message))
 			}
 			if len(tr.Details) > 0 {
 				ioStreams.Infof("        %s:\n", "Status Details")
 				for k, v := range tr.Details {
-					ioStreams.Infof("          %s: %s\n", k, v)
+					ioStreams.Infof("          %s: %s\n", cmdutil.SanitizeTerminalLine(k), cmdutil.SanitizeTerminal(v))
 				}
 			}
 		}
@@ -513,6 +559,32 @@ func getAppPhaseColor(appPhase commontypes.ApplicationPhase) *color.Color {
 	default:
 		return yellow
 	}
+}
+
+// readyConditionText is the Application's Ready condition as one line: its
+// status alone when True, otherwise followed by the reason and message. It is
+// empty when the controller set no Ready condition (before KubeVela 1.12).
+func readyConditionText(app *v1beta1.Application) string {
+	var cond *condition.Condition
+	for i := range app.Status.Conditions {
+		if app.Status.Conditions[i].Type == condition.TypeReady {
+			cond = &app.Status.Conditions[i]
+		}
+	}
+	if cond == nil {
+		return ""
+	}
+	if cond.Status == corev1.ConditionTrue {
+		return string(cond.Status)
+	}
+	text := string(cond.Status)
+	if cond.Reason != "" {
+		text += " (" + string(cond.Reason) + ")"
+	}
+	if cond.Message != "" {
+		text += ": " + cond.Message
+	}
+	return text
 }
 
 func getAppHealth(app *v1beta1.Application) bool {
@@ -658,7 +730,7 @@ func printMetrics(c client.Client, conf *rest.Config, appName, appNamespace stri
 	if err != nil {
 		return err
 	}
-	metrics, err := references.GetApplicationMetrics(c, conf, app)
+	metrics, err := references.GetApplicationMetrics(context.Background(), c, conf, app)
 	if err != nil {
 		return err
 	}

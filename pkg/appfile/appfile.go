@@ -57,9 +57,11 @@ import (
 	"github.com/oam-dev/kubevela/apis/types"
 	"github.com/oam-dev/kubevela/pkg/auth"
 	"github.com/oam-dev/kubevela/pkg/component"
+	velacuex "github.com/oam-dev/kubevela/pkg/cue/cuex"
 	"github.com/oam-dev/kubevela/pkg/cue/definition"
 	velaprocess "github.com/oam-dev/kubevela/pkg/cue/process"
 	"github.com/oam-dev/kubevela/pkg/oam"
+	"github.com/oam-dev/kubevela/pkg/oam/renderscope"
 	"github.com/oam-dev/kubevela/pkg/oam/util"
 	"github.com/oam-dev/kubevela/pkg/policy/ctxschema"
 	"github.com/oam-dev/kubevela/pkg/sources"
@@ -108,7 +110,36 @@ type Component struct {
 
 // EvalContext eval workload template and set the result to context
 func (comp *Component) EvalContext(ctx process.Context) error {
-	return comp.engine.Complete(ctx, comp.FullTemplate.TemplateStr, comp.Params)
+	defer withDefinitionScope(ctx, comp.FullTemplate, comp.Type)()
+	return replacedTypeError(comp.Reference, comp.FullTemplate, comp.engine.Complete(ctx, comp.FullTemplate.TemplateStr, comp.Params))
+}
+
+// withDefinitionScope records, for the template evaluation that follows, the
+// definition it comes from (pkg/oam/renderscope), so providers can tell a
+// definition installed outside the system definition namespace. It returns
+// the function that restores the context.
+func withDefinitionScope(ctx process.Context, t *Template, typ string) func() {
+	prev := ctx.GetCtx()
+	if prev == nil {
+		return func() {}
+	}
+	ref := definitionRef(t)
+	if ref.Name == "" {
+		ref.Name = typ
+	}
+	ctx.SetCtx(renderscope.WithDefinition(prev, ref))
+	return func() { ctx.SetCtx(prev) }
+}
+
+// traitOfType is the component's trait whose objects carry this trait type,
+// nil when none does.
+func (comp *Component) traitOfType(traitType string) *Trait {
+	for _, tr := range comp.Traits {
+		if tr.Name == traitType || (tr.TypeLabel != "" && tr.TypeLabel == traitType) {
+			return tr
+		}
+	}
+	return nil
 }
 
 // GetTemplateContext get workload template context, it will be used to eval status and health
@@ -166,7 +197,8 @@ func (trait *Trait) GetTypeLabel() string {
 
 // EvalContext eval trait template and set result to context
 func (trait *Trait) EvalContext(ctx process.Context) error {
-	return trait.engine.Complete(ctx, trait.Template, trait.Params)
+	defer withDefinitionScope(ctx, trait.FullTemplate, trait.Name)()
+	return replacedTypeError(trait.Reference, trait.FullTemplate, trait.engine.Complete(ctx, trait.Template, trait.Params))
 }
 
 // GetTemplateContext get trait template context, it will be used to eval status and health
@@ -245,7 +277,7 @@ func (af *Appfile) GeneratePolicyManifests(ctx context.Context, cli client.Clien
 			continue
 		}
 
-		un, err := af.generatePolicyUnstructured(policy)
+		un, err := af.generatePolicyUnstructured(policy, cli)
 		if err != nil {
 			return nil, err
 		}
@@ -254,8 +286,11 @@ func (af *Appfile) GeneratePolicyManifests(ctx context.Context, cli client.Clien
 	return manifests, nil
 }
 
-func (af *Appfile) generatePolicyUnstructured(workload *Component) ([]*unstructured.Unstructured, error) {
-	r, err := af.RenderPolicy(workload)
+func (af *Appfile) generatePolicyUnstructured(workload *Component, cli client.Client) ([]*unstructured.Unstructured, error) {
+	if cli == nil {
+		cli = af.KubeClient
+	}
+	r, err := af.renderPolicy(workload, cli)
 	if err != nil {
 		return nil, err
 	}
@@ -280,6 +315,12 @@ type RenderedPolicy struct {
 
 // RenderPolicy renders a policy's template as it is dispatched.
 func (af *Appfile) RenderPolicy(workload *Component) (*RenderedPolicy, error) {
+	return af.renderPolicy(workload, af.KubeClient)
+}
+
+// renderPolicy is RenderPolicy with cli, the caller's client, telling the
+// tenant write check namespaced types from cluster-scoped ones.
+func (af *Appfile) renderPolicy(workload *Component, cli client.Client) (*RenderedPolicy, error) {
 	ctxData := GenerateContextDataFromAppFile(af, workload.Name)
 	// A policy's manifests are rendered once and dispatched to the hub - Dispatch
 	// is called with an empty cluster, which means local. GenerateContextDataFromAppFile
@@ -300,15 +341,46 @@ func (af *Appfile) RenderPolicy(workload *Component) (*RenderedPolicy, error) {
 	for _, name := range r.outputNames {
 		all = append(all, r.Outputs[name])
 	}
+	ref := definitionRef(workload.FullTemplate)
+	if ref.Name == "" {
+		ref.Name = workload.Type
+	}
+	cli = scopeClient(cli)
 	for _, un := range all {
 		if len(un.GetName()) == 0 {
 			un.SetName(workload.Name)
 		}
+		// A policy's outputs are dispatched for the Application like a component's, so a
+		// policy installed outside the system namespace follows the tenant write rule.
+		// The target is taken before the Application's namespace is stamped on the
+		// object: when the client cannot tell the type's scope, a namespace stamped
+		// here would make a cluster-scoped object look namespaced.
+		prov := provenanceOf(ref, nil, un)
+		var target renderscope.Target
+		if prov.Tenant() {
+			target = renderscope.TargetOf(cli, "", un)
+			if target.Namespace == "" {
+				target.Namespace = af.Namespace
+			}
+		}
 		if len(un.GetNamespace()) == 0 {
 			un.SetNamespace(af.Namespace)
 		}
+		if prov.Tenant() {
+			if err := renderscope.CheckWriteFor(policyContext(ctxData), af.Namespace, prov, target); err != nil {
+				return nil, err
+			}
+		}
 	}
 	return r, nil
+}
+
+// policyContext is the Go context a policy is rendered with.
+func policyContext(ctxData velaprocess.ContextData) context.Context {
+	if ctxData.Ctx != nil {
+		return ctxData.Ctx
+	}
+	return context.Background()
 }
 
 func generatePolicyUnstructuredFromCUEModule(comp *Component, artifacts []*types.ComponentManifest, ctxData velaprocess.ContextData) (*RenderedPolicy, error) {
@@ -350,7 +422,7 @@ func (af *Appfile) isApplicationScopedPolicy(ctx context.Context, cli client.Cli
 
 	// Try to get from AppRevision first
 	if af.AppRevision != nil && af.AppRevision.Spec.PolicyDefinitions != nil {
-		if def, ok := af.AppRevision.Spec.PolicyDefinitions[policy.Type]; ok {
+		if def, ok := revisionPolicyDefinition(af.AppRevision, policy.Type); ok {
 			policyDef = &def
 		}
 	}
@@ -358,7 +430,7 @@ func (af *Appfile) isApplicationScopedPolicy(ctx context.Context, cli client.Cli
 	// If not in AppRevision, look it up from cluster
 	if policyDef == nil && cli != nil {
 		def := &v1beta1.PolicyDefinition{}
-		err := util.GetCapabilityDefinition(ctx, cli, def, policy.Type, af.app.Annotations)
+		err := GetTypeDefinition(ctx, cli, def, policy.Type, types.TypePolicy, af.app.Annotations)
 		if err != nil {
 			return false
 		}
@@ -428,9 +500,9 @@ func (af *Appfile) GenerateComponentManifest(comp *Component, mutate func(*velap
 	comp.Ctx = NewBasicContext(ctxData, comp.Params)
 	switch comp.CapabilityCategory {
 	case types.TerraformCategory:
-		return generateComponentFromTerraformModule(comp, af.Name, af.Namespace)
+		return generateComponentFromTerraformModule(comp, af.KubeClient, af.Name, af.Namespace)
 	default:
-		return generateComponentFromCUEModule(comp, ctxData)
+		return generateComponentFromCUEModule(comp, af.KubeClient, ctxData)
 	}
 }
 
@@ -617,11 +689,21 @@ func (af *Appfile) filterAndSetAnnotations(obj *unstructured.Unstructured) {
 	// Read before the merge below, because the Application's value would otherwise
 	// overwrite the component's own.
 	own := ann[oam.AnnotationLastAppliedConfig]
+	// A rendered Application, such as an addon's crate Application, runs its
+	// own workflow: the installing Application's publishVersion would pin it
+	// to its own spec, so it keeps the one it set.
+	ownPublishVersion, keepPublishVersion := "", false
+	if gvk := obj.GroupVersionKind(); gvk.Group == "core.oam.dev" && gvk.Kind == "Application" {
+		ownPublishVersion, keepPublishVersion = ann[oam.AnnotationPublishVersion]
+	}
 
 	// pass application's all annotations
 	maps.Copy(ann, af.AppAnnotations)
 	for _, k := range FilteredAnnotationKeys(af.AppAnnotations) {
 		delete(ann, k)
+	}
+	if keepPublishVersion {
+		ann[oam.AnnotationPublishVersion] = ownPublishVersion
 	}
 
 	switch {
@@ -775,19 +857,21 @@ func NewBasicContext(contextData velaprocess.ContextData, params map[string]inte
 	return pCtx
 }
 
-func generateComponentFromCUEModule(comp *Component, ctxData velaprocess.ContextData) (*types.ComponentManifest, error) {
+func generateComponentFromCUEModule(comp *Component, cli client.Client, ctxData velaprocess.ContextData) (*types.ComponentManifest, error) {
 	pCtx, err := PrepareProcessContext(comp, ctxData)
 	if err != nil {
 		return nil, err
 	}
-	return baseGenerateComponent(pCtx, comp, ctxData.AppName, ctxData.Namespace)
+	return baseGenerateComponent(pCtx, cli, comp, ctxData.AppName, ctxData.Namespace)
 }
 
-func generateComponentFromTerraformModule(comp *Component, appName, ns string) (*types.ComponentManifest, error) {
-	return baseGenerateComponent(comp.Ctx, comp, appName, ns)
+func generateComponentFromTerraformModule(comp *Component, cli client.Client, appName, ns string) (*types.ComponentManifest, error) {
+	return baseGenerateComponent(comp.Ctx, cli, comp, appName, ns)
 }
 
-func baseGenerateComponent(pCtx process.Context, comp *Component, appName, ns string) (*types.ComponentManifest, error) {
+// baseGenerateComponent renders comp. cli is the caller's client, which tells
+// the tenant write check namespaced types from cluster-scoped ones.
+func baseGenerateComponent(pCtx process.Context, cli client.Client, comp *Component, appName, ns string) (*types.ComponentManifest, error) {
 	var err error
 	// The component identity is already in place from PrepareProcessContext; a
 	// trait inherits it and adds its own type.
@@ -816,7 +900,7 @@ func baseGenerateComponent(pCtx process.Context, comp *Component, appName, ns st
 			}
 		}
 	}
-	compManifest, err := evalWorkloadWithContext(pCtx, comp, ns, appName)
+	compManifest, err := evalWorkloadWithContext(pCtx, cli, comp, ns, appName)
 	if err != nil {
 		return nil, err
 	}
@@ -858,30 +942,35 @@ func makeWorkloadWithContext(pCtx process.Context, comp *Component, ns, appName 
 		}
 	}
 	commonLabels := definition.GetCommonLabels(definition.GetBaseContextLabels(pCtx))
-	// Keep revisioned definition names such as "configmap-component-v1" in the
-	// label. Resolve to the installed definition name only for crate references
-	// containing slashes (e.g. "s3/v1/bucket"), which are invalid label values.
-	// The name has to be non-empty to be preferred: a template loaded from a file
-	// or an application revision (dry-run, live-diff) carries a ComponentDefinition
-	// with no metadata.name, and taking it blindly would blank the label.
-	resolvedType := comp.Type
-	if strings.Contains(comp.Type, "/") && comp.FullTemplate != nil {
-		if comp.FullTemplate.ComponentDefinition != nil && comp.FullTemplate.ComponentDefinition.Name != "" {
-			resolvedType = comp.FullTemplate.ComponentDefinition.Name
-		} else if comp.FullTemplate.WorkloadDefinition != nil && comp.FullTemplate.WorkloadDefinition.Name != "" {
-			resolvedType = comp.FullTemplate.WorkloadDefinition.Name
-		}
-	}
-	util.AddLabels(workload, util.MergeMapOverrideWithDst(commonLabels, map[string]string{oam.WorkloadTypeLabel: resolvedType}))
+	util.AddLabels(workload, util.MergeMapOverrideWithDst(commonLabels, map[string]string{oam.WorkloadTypeLabel: comp.WorkloadTypeLabel()}))
 	return workload, nil
 }
 
+// WorkloadTypeLabel is the value of the workload type label on the component's
+// workload. Revisioned definition names such as "configmap-component-v1" are
+// kept. Only a crate reference containing slashes (e.g. "s3/v1/bucket"), which
+// is not a valid label value, resolves to the installed definition's name. That
+// name has to be non-empty to be preferred: a template loaded from a file or an
+// application revision (dry-run, live-diff) carries a ComponentDefinition with
+// no metadata.name, and taking it blindly would blank the label.
+func (comp *Component) WorkloadTypeLabel() string {
+	if strings.Contains(comp.Type, "/") && comp.FullTemplate != nil {
+		if comp.FullTemplate.ComponentDefinition != nil && comp.FullTemplate.ComponentDefinition.Name != "" {
+			return comp.FullTemplate.ComponentDefinition.Name
+		}
+		if comp.FullTemplate.WorkloadDefinition != nil && comp.FullTemplate.WorkloadDefinition.Name != "" {
+			return comp.FullTemplate.WorkloadDefinition.Name
+		}
+	}
+	return comp.Type
+}
+
 // evalWorkloadWithContext evaluate the workload's template to generate component manifest
-func evalWorkloadWithContext(pCtx process.Context, comp *Component, ns, appName string) (*types.ComponentManifest, error) {
+func evalWorkloadWithContext(pCtx process.Context, cli client.Client, comp *Component, ns, appName string) (*types.ComponentManifest, error) {
 	compManifest := &types.ComponentManifest{}
 	workload, err := makeWorkloadWithContext(pCtx, comp, ns, appName)
 	if err != nil {
-		return nil, err
+		return nil, replacedTypeError(comp.Reference, comp.FullTemplate, err)
 	}
 	compManifest.ComponentOutput = workload
 
@@ -891,7 +980,11 @@ func evalWorkloadWithContext(pCtx process.Context, comp *Component, ns, appName 
 	for i, assist := range assists {
 		tr, err := assist.Ins.Unstructured()
 		if err != nil {
-			return nil, errors.Wrapf(err, "evaluate trait=%s template for component=%s app=%s", assist.Name, comp.Name, appName)
+			err = errors.Wrapf(err, "evaluate trait=%s template for component=%s app=%s", assist.Name, comp.Name, appName)
+			if trait := comp.traitOfType(assist.Type); trait != nil {
+				err = replacedTypeError(trait.Reference, trait.FullTemplate, err)
+			}
+			return nil, err
 		}
 		labels := util.MergeMapOverrideWithDst(commonLabels, map[string]string{oam.TraitTypeLabel: assist.Type})
 		if assist.Name != "" {
@@ -899,6 +992,12 @@ func evalWorkloadWithContext(pCtx process.Context, comp *Component, ns, appName 
 		}
 		util.AddLabels(tr, labels)
 		compManifest.ComponentOutputsAndTraits[i] = tr
+	}
+	if err := confineTenantOutputs(pCtx, cli, comp, []string{ns}, compManifest, assists); err != nil {
+		return nil, err
+	}
+	if err := confineSystemOutputs(pCtx, comp, compManifest, assists); err != nil {
+		return nil, err
 	}
 	return compManifest, nil
 }
@@ -1074,13 +1173,20 @@ func GenerateContextDataFromAppFile(appfile *Appfile, wlName string) velaprocess
 		SourceSensitivePaths: map[string][]string{},
 		SourceCacheStore:     appfile.SourceCacheStore,
 	}
-	if data.SourceCacheStore == nil {
-		data.SourceCacheStore = sources.NewSecretSourceCacheStore(appfile.KubeClient)
+	if velacuex.Sandboxed(appfile.Context) {
+		// A sandboxed render resolves untrusted input. It neither reads nor
+		// writes the cache the cluster shares, the process-level LRU included:
+		// see sources.NewNoSourceCacheStore.
+		data.SourceCacheStore = sources.NewNoSourceCacheStore()
+	} else {
+		if data.SourceCacheStore == nil {
+			data.SourceCacheStore = sources.NewSecretSourceCacheStore(appfile.KubeClient)
+		}
+		// Front the persistent store (Layer 2) with the shared process-level LRU
+		// (Layer 1) so cache entries are shared across Applications and survive
+		// across reconciles. Keyed by the resolved storage.key.
+		data.SourceCacheStore = sources.NewLRUSourceCacheStore(data.SourceCacheStore)
 	}
-	// Front the persistent store (Layer 2) with the shared process-level LRU
-	// (Layer 1) so cache entries are shared across Applications and survive
-	// across reconciles. Keyed by the resolved storage.key.
-	data.SourceCacheStore = sources.NewLRUSourceCacheStore(data.SourceCacheStore)
 	for _, source := range appfile.Sources {
 		props := map[string]interface{}{}
 		if source.Properties != nil && len(source.Properties.Raw) > 0 {

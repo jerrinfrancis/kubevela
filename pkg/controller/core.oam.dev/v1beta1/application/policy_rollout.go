@@ -20,6 +20,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"sort"
 	"strings"
 
@@ -35,6 +36,7 @@ import (
 
 	"github.com/oam-dev/kubevela/apis/core.oam.dev/v1beta1"
 	common2 "github.com/oam-dev/kubevela/pkg/controller/common"
+	"github.com/oam-dev/kubevela/pkg/crate/naming"
 	"github.com/oam-dev/kubevela/pkg/oam"
 	"github.com/oam-dev/kubevela/pkg/resourcekeeper"
 	"github.com/oam-dev/kubevela/pkg/utils/apply"
@@ -157,13 +159,13 @@ func appPolicySelection(annotations map[string]string, s policySetting) (policyS
 	return parsePolicySelection(value)
 }
 
-// policyDefinitionName is the name a setting list refers to a policy by: its PolicyDefinition
-// name, without any @version.
+// policyDefinitionName is the name a setting list refers to a policy by: its installed
+// PolicyDefinition name, without any @version.
 func policyDefinitionName(policyType string) string {
 	if idx := strings.Index(policyType, "@"); idx > 0 {
-		return policyType[:idx]
+		policyType = policyType[:idx]
 	}
-	return policyType
+	return naming.DefinitionNameOf(policyType)
 }
 
 // policySettingEnabledWith resolves s for one policy of app: the app's annotation, then the
@@ -222,6 +224,18 @@ func policyConfigWarnings(results []RenderedPolicyResult) []string {
 	for _, result := range results {
 		for _, w := range result.SettingWarnings {
 			warnings = append(warnings, fmt.Sprintf("policy %s: %s", policyDefinitionName(result.PolicyType), w))
+		}
+	}
+	return warnings
+}
+
+// policyOutputWarnings describes the output keys policies set that were ignored.
+func policyOutputWarnings(results []RenderedPolicyResult) []string {
+	var warnings []string
+	for _, result := range results {
+		if len(result.IgnoredOutput) > 0 {
+			warnings = append(warnings, fmt.Sprintf("policy %s: output %s ignored: the identity the Application runs as is set only from the request that wrote it",
+				policyDefinitionName(result.PolicyType), strings.Join(result.IgnoredOutput, ", ")))
 		}
 	}
 	return warnings
@@ -450,7 +464,11 @@ func holdPolicyData(app *v1beta1.Application, results []RenderedPolicyResult, ap
 			copied := *current
 			output = &copied
 		}
-		output.Labels, output.Annotations, output.Ctx = prev.Labels, prev.Annotations, prev.Context
+		// The record is read from a ConfigMap in the app's namespace: what it says a policy applied
+		// gets no identity annotation through either.
+		annotations := maps.Clone(prev.Annotations)
+		dropIdentityAnnotations(annotations)
+		output.Labels, output.Annotations, output.Ctx = prev.Labels, annotations, prev.Context
 		held.Transforms = output
 		held.DataPending = true
 		out[i] = held
@@ -613,9 +631,15 @@ func removedPolicyMetadata(app *v1beta1.Application, record policyMetadataRecord
 		}
 		return out
 	}
+	removedAnnotations := removed(record.annotations, annotations, app.Annotations)
+	for k := range removedAnnotations {
+		if !identityRemovable(k) {
+			delete(removedAnnotations, k)
+		}
+	}
 	return policyMetadataRecord{
 		labels:      removed(record.labels, labels, app.Labels),
-		annotations: removed(record.annotations, annotations, app.Annotations),
+		annotations: removedAnnotations,
 	}
 }
 

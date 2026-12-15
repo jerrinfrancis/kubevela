@@ -157,8 +157,15 @@ func (p *PolicyDefinition) Labels(labels map[string]string) *PolicyDefinition {
 	return p
 }
 
-// GetLabels returns the policy's metadata labels.
-func (p *PolicyDefinition) GetLabels() map[string]string { return p.labels }
+// GetLabels returns the policy's metadata labels, lifecycle marks included.
+func (p *PolicyDefinition) GetLabels() map[string]string { return p.withLifecycleLabels(p.labels) }
+
+// Deprecated marks the policy deprecated: a new use is refused unless the
+// Application opts in.
+func (p *PolicyDefinition) Deprecated() *PolicyDefinition {
+	p.markDeprecated()
+	return p
+}
 
 // ManageHealthCheck marks this policy as managing health checks.
 func (p *PolicyDefinition) ManageHealthCheck() *PolicyDefinition {
@@ -225,7 +232,7 @@ func (p *PolicyDefinition) DefType() DefinitionType { return DefinitionTypePolic
 func (p *PolicyDefinition) ToCue() string {
 	// If raw CUE is set, use it with the name from NewPolicy() taking precedence
 	if p.HasRawCUE() {
-		return p.GetRawCUEWithName()
+		return p.mustRawCUEWithSettings(p.rawCUESettings())
 	}
 
 	gen := NewPolicyCUEGenerator()
@@ -233,6 +240,33 @@ func (p *PolicyDefinition) ToCue() string {
 		gen.WithImports(p.GetImports()...)
 	}
 	return gen.GenerateFullDefinition(p)
+}
+
+// rawCUESettings lists the builder settings a raw-CUE policy must carry.
+func (p *PolicyDefinition) rawCUESettings() []rawCUEAttribute {
+	attrs := p.rawCUEAttributes()
+	if p.scope != "" {
+		attrs = append(attrs, rawCUEAttribute{key: "scope", value: string(p.scope)})
+	}
+	if p.global {
+		attrs = append(attrs, rawCUEAttribute{key: "global", value: true})
+	}
+	if p.priority != nil {
+		attrs = append(attrs, rawCUEAttribute{key: "priority", value: *p.priority})
+	}
+	if p.manageHealthCheck {
+		attrs = append(attrs, rawCUEAttribute{key: "manageHealthCheck", value: true})
+	}
+	return attrs
+}
+
+// checkRawCUE reports builder settings that conflict with the raw CUE.
+func (p *PolicyDefinition) checkRawCUE() error {
+	if !p.HasRawCUE() {
+		return nil
+	}
+	_, err := p.rawCUEWithSettings(p.rawCUESettings())
+	return err
 }
 
 // ToYAML generates the Kubernetes YAML representation of the PolicyDefinition.
@@ -316,7 +350,8 @@ func (g *PolicyCUEGenerator) WithImports(imports ...string) *PolicyCUEGenerator 
 // reused generator does not carry one policy's imports into the next.
 func (g *PolicyCUEGenerator) detectRequiredImports(p *PolicyDefinition) []string {
 	scan := NewCUEGenerator()
-	for _, param := range append(append([]Param{}, p.GetParams()...), p.ctxSchema...) {
+	params := append(append([]Param{}, p.GetParams()...), p.ctxSchema...)
+	for _, param := range append(params, helperParams(p.GetHelperDefinitions())...) {
 		scan.collectImportsFromValue(param)
 		scan.collectImportsFromParamValidators(param)
 	}
@@ -380,15 +415,15 @@ func (g *PolicyCUEGenerator) GenerateFullDefinition(p *PolicyDefinition) string 
 		sb.WriteString(fmt.Sprintf("%sannotations: {}\n", g.indent))
 	}
 	sb.WriteString(fmt.Sprintf("%sdescription: %q\n", g.indent, p.GetDescription()))
-	if len(p.labels) > 0 {
-		keys := make([]string, 0, len(p.labels))
-		for k := range p.labels {
+	if labels := p.GetLabels(); len(labels) > 0 {
+		keys := make([]string, 0, len(labels))
+		for k := range labels {
 			keys = append(keys, k)
 		}
 		sort.Strings(keys)
 		sb.WriteString(fmt.Sprintf("%slabels: {\n", g.indent))
 		for _, k := range keys {
-			sb.WriteString(fmt.Sprintf("%s\t%q: %q\n", g.indent, k, p.labels[k]))
+			sb.WriteString(fmt.Sprintf("%s\t%q: %q\n", g.indent, k, labels[k]))
 		}
 		sb.WriteString(fmt.Sprintf("%s}\n", g.indent))
 	} else {

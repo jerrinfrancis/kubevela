@@ -20,6 +20,7 @@ limitations under the License.
 package component
 
 import (
+	"context"
 	"fmt"
 	"net/url"
 	"strings"
@@ -55,6 +56,10 @@ type GitAddonSource struct {
 	Path           string `json:"path,omitempty"`
 	Token          string `json:"token,omitempty"`
 	TokenSecretRef string `json:"tokenSecretRef,omitempty"`
+	// TagFormat is how a git crate registry tags a package version:
+	// GitTagNameVersion (the default when empty) or GitTagVersion. Addon
+	// registries do not read it.
+	TagFormat string `json:"tagFormat,omitempty"`
 }
 
 // GetToken returns the token of the source
@@ -88,6 +93,7 @@ func (g *GitAddonSource) SafeCopy() *GitAddonSource {
 		URL:            g.URL,
 		Path:           g.Path,
 		TokenSecretRef: g.TokenSecretRef,
+		TagFormat:      g.TagFormat,
 	}
 }
 
@@ -182,8 +188,8 @@ func (g *GitlabAddonSource) SafeCopy() *GitlabAddonSource {
 // chart (pushed via `helm push oci://...`).
 //
 // The two transports authenticate through different fields. An http(s):// URL
-// uses Password, which stays in the registry ConfigMap. An oci:// URL uses
-// Token, which is moved into a Secret and referenced by TokenSecretRef. Setting
+// uses Password, an oci:// URL uses Token. The registry store moves either into
+// the registry's own Secret and records TokenSecretRef. Setting
 // the field belonging to the other scheme is a misconfiguration rather than a
 // fallback, because it would otherwise reach the registry as anonymous access
 // and fail as an opaque 401.
@@ -196,8 +202,8 @@ type HelmSource struct {
 	// Token authenticates an oci:// registry. For ECR the Username is "AWS" and
 	// the Token is the output of `aws ecr get-login-password`.
 	Token string `json:"token,omitempty"`
-	// TokenSecretRef names the Secret holding Token once it has been moved out
-	// of the ConfigMap.
+	// TokenSecretRef names the Secret holding Token, or Password for an
+	// http(s):// repository, once it has been moved out of the ConfigMap.
 	TokenSecretRef string `json:"tokenSecretRef,omitempty"`
 }
 
@@ -332,6 +338,18 @@ type AsyncReader interface {
 	RelativePath(item Item) string
 }
 
+// TagLister is a reader that lists its repository's tags, each with the
+// commit it names.
+type TagLister interface {
+	ListTags(ctx context.Context) (map[string]string, error)
+}
+
+// PackageLister is a reader that lists one package directory without listing
+// the whole registry. A missing directory is ErrPackageNotExist.
+type PackageLister interface {
+	ListPackage(name string) (SourceMeta, error)
+}
+
 // ReaderType marks where to read addon files
 type ReaderType string
 
@@ -352,12 +370,21 @@ type ReaderOption func(*readerConfig)
 type readerConfig struct {
 	// ref overrides the branch, tag or commit the registry URL pinned.
 	ref string
+	// packageFile is the file that marks a package directory in a flat
+	// listing; empty is MetadataFileName.
+	packageFile string
 }
 
 // WithRef reads at a specific branch, tag or commit instead of whatever the
 // registry URL pinned.
 func WithRef(ref string) ReaderOption {
 	return func(c *readerConfig) { c.ref = ref }
+}
+
+// WithPackageFile finds packages in a flat listing by file instead of by
+// metadata.yaml: _crate.cue for a crate, module.yaml for a module.
+func WithPackageFile(name string) ReaderOption {
+	return func(c *readerConfig) { c.packageFile = name }
 }
 
 func newReaderConfig(opts []ReaderOption) readerConfig {
@@ -419,6 +446,7 @@ func NewAsyncReader(baseURL, bucket, repo, subPath, token string, rdType ReaderT
 			bucketEndPoint: bucketEndPoint,
 			path:           subPath,
 			client:         resty.New(),
+			packageFile:    cfg.packageFile,
 		}, nil
 	}
 	return nil, fmt.Errorf("invalid addon registry type '%s'", rdType)

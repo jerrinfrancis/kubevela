@@ -278,8 +278,15 @@ func (t *TraitDefinition) Labels(labels map[string]string) *TraitDefinition {
 	return t
 }
 
-// GetLabels returns the trait's metadata labels.
-func (t *TraitDefinition) GetLabels() map[string]string { return t.labels }
+// GetLabels returns the trait's metadata labels, lifecycle marks included.
+func (t *TraitDefinition) GetLabels() map[string]string { return t.withLifecycleLabels(t.labels) }
+
+// Deprecated marks the trait deprecated: a new use is refused unless the
+// Application opts in.
+func (t *TraitDefinition) Deprecated() *TraitDefinition {
+	t.markDeprecated()
+	return t
+}
 
 // RunOn adds placement conditions specifying which clusters this trait should run on.
 // Use the placement package's fluent API to build conditions.
@@ -390,7 +397,7 @@ func (t *TraitDefinition) ToCue() string {
 		// positives from paths like "patch: spec: template: spec:" which contain "template:"
 		// but not as a top-level block.
 		if hasTopLevelTemplateBlock(t.rawCUE) {
-			result = t.GetRawCUEWithName()
+			result = t.mustRawCUEWithSettings(t.rawCUESettings())
 		} else {
 			// Otherwise, it's template content only - generate header with fluent API metadata
 			result = gen.GenerateDefinitionWithRawTemplate(t, t.rawCUE)
@@ -401,6 +408,21 @@ func (t *TraitDefinition) ToCue() string {
 
 	// Format the CUE output for consistency
 	return formatCUE(result)
+}
+
+// rawCUESettings lists the builder settings a trait with a full raw-CUE
+// definition must carry. A raw template alone gets the generated header.
+func (t *TraitDefinition) rawCUESettings() []rawCUEAttribute {
+	return append(t.rawCUEAttributes(), t.inheritanceAttributes()...)
+}
+
+// checkRawCUE reports builder settings that conflict with the raw CUE.
+func (t *TraitDefinition) checkRawCUE() error {
+	if t.rawCUE == "" || !hasTopLevelTemplateBlock(t.rawCUE) {
+		return nil
+	}
+	_, err := t.rawCUEWithSettings(t.rawCUESettings())
+	return err
 }
 
 // formatCUE formats a CUE string using the standard CUE formatter.
@@ -495,7 +517,7 @@ func (g *TraitCUEGenerator) detectRequiredImports(t *TraitDefinition) []string {
 	// with MinLen/MaxLen requires "strings"). Scan params first so traits
 	// without a Template(func(tpl)) body (raw TemplateBlock, status-only,
 	// etc.) still pick up the imports their parameter schema needs.
-	for _, param := range t.GetParams() {
+	for _, param := range append(append([]Param{}, t.GetParams()...), helperParams(t.GetHelperDefinitions())...) {
 		if ir, ok := param.(ImportRequirer); ok {
 			for _, imp := range ir.RequiredImports() {
 				scan.addImportIfMissing(imp)
@@ -508,7 +530,7 @@ func (g *TraitCUEGenerator) detectRequiredImports(t *TraitDefinition) []string {
 	// array params, so those messages can still reference a CUE stdlib call.
 	// Scanned before the template check so traits without a Template body are
 	// covered too.
-	for _, param := range t.GetParams() {
+	for _, param := range append(append([]Param{}, t.GetParams()...), helperParams(t.GetHelperDefinitions())...) {
 		scan.collectImportsFromParamValidators(param)
 	}
 
@@ -594,11 +616,11 @@ func (g *TraitCUEGenerator) GenerateFullDefinition(t *TraitDefinition) string {
 		sb.WriteString(fmt.Sprintf("%sannotations: {}\n", g.indent))
 	}
 
-	if len(t.labels) > 0 {
-		labelKeys := sortedKeys(t.labels)
+	if labels := t.GetLabels(); len(labels) > 0 {
+		labelKeys := sortedKeys(labels)
 		sb.WriteString(fmt.Sprintf("%slabels: {\n", g.indent))
 		for _, k := range labelKeys {
-			sb.WriteString(fmt.Sprintf("%s\t%q: %q\n", g.indent, k, t.labels[k]))
+			sb.WriteString(fmt.Sprintf("%s\t%q: %q\n", g.indent, k, labels[k]))
 		}
 		sb.WriteString(fmt.Sprintf("%s}\n", g.indent))
 	} else {
@@ -1730,11 +1752,11 @@ func (g *TraitCUEGenerator) GenerateDefinitionWithRawTemplate(t *TraitDefinition
 		sb.WriteString(fmt.Sprintf("%sannotations: {}\n", g.indent))
 	}
 
-	if len(t.labels) > 0 {
-		labelKeys := sortedKeys(t.labels)
+	if labels := t.GetLabels(); len(labels) > 0 {
+		labelKeys := sortedKeys(labels)
 		sb.WriteString(fmt.Sprintf("%slabels: {\n", g.indent))
 		for _, k := range labelKeys {
-			sb.WriteString(fmt.Sprintf("%s\t%q: %q\n", g.indent, k, t.labels[k]))
+			sb.WriteString(fmt.Sprintf("%s\t%q: %q\n", g.indent, k, labels[k]))
 		}
 		sb.WriteString(fmt.Sprintf("%s}\n", g.indent))
 	} else {

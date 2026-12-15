@@ -79,6 +79,40 @@ const (
 	// LabelAddonName indicates the name of the corresponding Addon
 	LabelAddonName = "addons.oam.dev/name"
 
+	// LabelAddonPending marks a definition an addon added that its workflow
+	// has not yet succeeded for. Its value is the addon Application, in
+	// vela-system, which alone may use the definition until the label is
+	// cleared.
+	LabelAddonPending = "addons.oam.dev/pending"
+
+	// AnnotationAddonPendingReason says why a definition an addon installed
+	// cannot render yet after the addon's workflow succeeded, such as a
+	// workload kind the cluster does not serve.
+	AnnotationAddonPendingReason = "addons.oam.dev/pending-reason"
+
+	// AnnotationDefinitionDeprecatedBy names what stopped shipping or
+	// selecting a definition Applications still used: addon:<addon>@<version>
+	// or crate:<crate>@<version>. An addon's definition keeps it, labelled
+	// deprecated, until removed by hand; a crate's goes once no Application
+	// uses it. Shipping or selecting the definition again clears it.
+	AnnotationDefinitionDeprecatedBy = "definition.oam.dev/deprecated-by"
+	// AnnotationAddonPlan records, on an addon's Application, the plan it was
+	// last enabled or upgraded with.
+	AnnotationAddonPlan = "addons.oam.dev/plan"
+	// AnnotationAddonRenderedWith records, on an addon's Application, the
+	// cluster facts its templates last rendered with.
+	AnnotationAddonRenderedWith = "addons.oam.dev/rendered-with"
+	// AnnotationAddonPreviousVersion records, on an addon's Application, the
+	// version its most recent version change came from.
+	AnnotationAddonPreviousVersion = "addons.oam.dev/previous-version"
+	// AnnotationAddonInstalledVersion records, on an addon's Application, the
+	// version its upgrade rules compared when its workflow last succeeded.
+	AnnotationAddonInstalledVersion = "addons.oam.dev/installed-version"
+
+	// AnnotationAllowDeprecated lists, comma separated, the deprecated
+	// definitions an Application may start using.
+	AnnotationAllowDeprecated = "app.oam.dev/allow-deprecated"
+
 	// LabelAddonAuxiliaryName indicates the name of the auxiliary resource in addon app template
 	LabelAddonAuxiliaryName = "addons.oam.dev/auxiliary-name"
 
@@ -230,6 +264,14 @@ const (
 	// a policy with apply-data-changes on re-applies the components without a new revision.
 	AnnotationPolicyContextHash = "app.oam.dev/policy-context-hash"
 
+	// AnnotationRecordRefused is set on an owner's current (versioned) ResourceTracker when a
+	// dispatch of its generation could not record resources because a tracker would pass the
+	// decode ceiling (--max-decompressed-spec-bytes); its value says which tracker and by how
+	// much. The tracker then does not record everything its generation dispatched, so the garbage
+	// collection of a failed run (garbage-collect policy continueOnFailure) collects no older
+	// generation for as long as the tracker lives; a successful run collects them as before.
+	AnnotationRecordRefused = "app.oam.dev/record-refused"
+
 	// AnnotationAppGeneration records, on an ApplicationRevision, the generation of the Application
 	// it was last written for. A revision stores the spec after policy transforms, so this tells an
 	// author edit apart from a spec-rewriting policy.
@@ -257,7 +299,10 @@ const (
 	// - RFC3339 timestamp (e.g., "2025-01-15T14:30:00Z"): One-time restart at specified time.
 	//   Annotation is automatically removed after being processed.
 	// - Duration (e.g., "5m", "1h", "30s"): Recurring restart with minimum interval after each completion.
-	//   Annotation persists; automatically reschedules after each workflow completion.
+	//   Annotation persists; automatically reschedules after each workflow completion. The interval
+	//   must be at least MinWorkflowRestartInterval (10s): a shorter one is refused at admission when
+	//   new or changed, and a stored one is treated as 10s by the controller, with a Warning Event.
+	// Any other value is admitted with a warning when new or changed and ignored by the controller (see ParseWorkflowRestart).
 	// All modes are GitOps-safe: the schedule is stored in status.workflowRestartScheduledAt.
 	AnnotationWorkflowRestart = "app.oam.dev/restart-workflow"
 
@@ -280,6 +325,14 @@ const (
 
 	// AnnotationApplicationGroup indicates the group of the Application to use to apply resources
 	AnnotationApplicationGroup = "app.oam.dev/group"
+
+	// AnnotationApplicationIdentitySignature is the mutating webhook's signature over the identity
+	// it stamped, naming the key that made it. It covers the Application's namespace and name (its
+	// generateName on a create that has no name yet), the username, group and service account
+	// annotations, a digest of the spec, and the Application's UID, or on a create, which has no
+	// UID yet, the time it was signed. It shows the controller that the identity came from the
+	// webhook, for this Application and this spec, and not from whoever wrote the Application.
+	AnnotationApplicationIdentitySignature = "app.oam.dev/identity-signature"
 
 	// AnnotationAppSharedBy records who share the application
 	AnnotationAppSharedBy = "app.oam.dev/shared-by"
